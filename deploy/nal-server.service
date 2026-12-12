@@ -1,0 +1,22 @@
+[Unit]
+Description=NAL central policy server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=nal
+Group=nal
+ExecStart=/usr/local/bin/policy-server serve
+EnvironmentFile=/etc/nal/server.env
+StateDirectory=nal
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

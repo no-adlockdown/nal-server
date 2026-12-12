@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.dependencies]
+common-proto = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+policy-compiler = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+common-crypto = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+common-policy = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+
+[workspace.package]
+version = "0.3.0"
+license = "MIT OR Apache-2.0"

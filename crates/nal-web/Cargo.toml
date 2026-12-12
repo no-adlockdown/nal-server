@@ -1,0 +1,5 @@
+[package]
+name="nal-web"
+version.workspace = true
+license.workspace = true
+edition="2021"

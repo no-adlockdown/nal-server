@@ -1,0 +1,30 @@
+[package]
+name = "policy-server"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+
+[dependencies]
+common-proto.workspace = true
+common-policy.workspace = true
+nal-web = {path="../nal-web"}
+zeroize = "1"
+uuid = "1"
+common-crypto.workspace = true
+policy-compiler.workspace = true
+async-stream = "0.3"
+anyhow = "1"
+axum = "0.7"
+ed25519-dalek = "2"
+hex = "0.4"
+ldap3 = "0.11"
+openssl = {version="0.10",features=["vendored"]}
+prost = "0.13"
+rusqlite = {version="0.32",features=["bundled","blob"]}
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+tokio = {version="1",features=["full"]}
+tokio-stream = {version="0.1",features=["net","sync"]}
+tonic = {version="0.12",features=["tls"]}
+axum-server = {version="0.7",features=["tls-openssl"]}
+tempfile = "3"
