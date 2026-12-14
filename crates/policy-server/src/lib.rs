@@ -35,7 +35,9 @@ impl App {
     pub fn open(path: &Path, dir: &Path) -> Result<Self> {
         let keys = keys::Keys::load(dir)?;
         let mut c = Connection::open(path)?;
-        c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+        c.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+        )?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
         let existing: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if existing == 1 && path != Path::new(":memory:") {
@@ -218,12 +220,6 @@ impl App {
         Ok(serde_json::json!({"version":v,"warnings":compiled.warnings,"published":!validate}))
     }
     fn ingest(&self, host: &str, b: EventBatch) -> Result<EventAck> {
-        let mut c = self.conn()?;
-        let tx = c.transaction()?;
-        let (seq, prev): (u64, Vec<u8>) =
-            tx.query_row("SELECT last_seq,ack FROM hosts WHERE id=?", [host], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
         ensure!(
             !b.events.is_empty() && b.batch_hash == common_crypto::batch_digest(&b),
             "invalid batch digest or empty batch"
@@ -240,6 +236,22 @@ impl App {
                 .all(|(i, e)| e.sequence == b.first_seq + i as u64),
             "non-contiguous sequence"
         );
+        let received = now();
+        let rows = b
+            .events
+            .iter()
+            .map(|e| {
+                let mut data = serde_json::to_value(e)?;
+                data["received_at"] = received.into();
+                serde_json::to_string(&data)
+            })
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let mut c = self.conn()?;
+        let tx = c.transaction()?;
+        let (seq, prev): (u64, Vec<u8>) =
+            tx.query_row("SELECT last_seq,ack FROM hosts WHERE id=?", [host], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
         if end <= seq {
             let digest: Option<Vec<u8>> = tx
                 .query_row(
@@ -250,19 +262,19 @@ impl App {
                 .optional()?;
             ensure!(digest.as_ref() == Some(&b.batch_hash), "conflicting replay");
             return Ok(EventAck {
-                last_seq: seq,
-                ack_hash: prev,
+                last_seq: end,
+                ack_hash: b.batch_hash,
             });
         }
         ensure!(
             b.first_seq == seq + 1 && prev == b.prev_hash,
             "broken chain"
         );
-        for e in &b.events {
-            tx.execute(
-                "INSERT INTO audit_events VALUES(?,?,?,?)",
-                params![host, e.sequence, serde_json::to_string(e)?, b.batch_hash],
-            )?;
+        {
+            let mut stmt = tx.prepare_cached("INSERT INTO audit_events VALUES(?,?,?,?)")?;
+            for (e, data) in b.events.iter().zip(rows) {
+                stmt.execute(params![host, e.sequence, data, b.batch_hash])?;
+            }
         }
         tx.execute(
             "UPDATE hosts SET last_seq=?,ack=? WHERE id=?",
@@ -301,6 +313,83 @@ mod tests {
         }
         versions.sort();
         assert_eq!(versions, [1, 2, 3, 4]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod throughput {
+    use super::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    #[ignore = "paced 100 events/sec, run explicitly with --ignored --nocapture"]
+    fn sustained_ingest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        keys::init(
+            &temp.path().join("keys"),
+            &temp.path().join("offline"),
+            "localhost",
+        )?;
+        let app = App::open(&temp.path().join("db"), &temp.path().join("keys"))?;
+        let hosts = (0..1000).map(|i| format!("demo-{i}")).collect::<Vec<_>>();
+        {
+            let mut c = app.conn()?;
+            let tx = c.transaction()?;
+            for h in &hosts {
+                tx.execute("INSERT INTO hosts(id,hostname,fingerprint,status,seen) VALUES(?1,?1,?2,'{}',0)",params![h,sha256(h.as_bytes())])?;
+            }
+            tx.commit()?;
+        }
+        let seconds: u64 = std::env::var("NAL_TEST_SECONDS")
+            .unwrap_or_else(|_| "120".into())
+            .parse()?;
+        ensure!((10..=3600).contains(&seconds));
+        let mut heads = vec![vec![0; 32]; 1000];
+        let mut latency = vec![];
+        let mut commits = vec![];
+        let start = Instant::now();
+        for n in 0..100 * seconds {
+            let due = start + Duration::from_millis(n * 10);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let idx = n as usize % 1000;
+            let h = &hosts[idx];
+            let seq = n / 1000 + 1;
+            let mut b = EventBatch {
+                first_seq: seq,
+                prev_hash: heads[idx].clone(),
+                events: vec![Event {
+                    sequence: seq,
+                    timestamp: now(),
+                    provider: "Microsoft-Windows-AppLocker".into(),
+                    event_id: 8006,
+                    path: "demo.msi".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            b.batch_hash = common_crypto::batch_digest(&b).to_vec();
+            let t = Instant::now();
+            let ack = app.ingest(h, b)?;
+            commits.push(t.elapsed().as_micros());
+            heads[idx] = ack.ack_hash;
+            let found: String = app.read()?.query_row(
+                "SELECT json_extract(data,'$.path') FROM audit_events WHERE host=? AND sequence=?",
+                params![h, seq],
+                |r| r.get(0),
+            )?;
+            assert_eq!(found, "demo.msi");
+            latency.push(due.elapsed().as_micros());
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let count = app
+            .read()?
+            .query_row("SELECT count(*) FROM audit_events", [], |r| {
+                r.get::<_, usize>(0)
+            })?;
+        assert_eq!(count, latency.len());
+        latency.sort_unstable();
+        commits.sort_unstable();
+        println!("events={count} elapsed={elapsed:.3}s eps={:.2} ingest_p95={}us due_to_read_p95={}us max={}us",count as f64/elapsed,commits[count*95/100-1],latency[count*95/100-1],latency[count-1]);
         Ok(())
     }
 }

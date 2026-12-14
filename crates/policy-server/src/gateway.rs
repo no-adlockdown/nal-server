@@ -2,6 +2,34 @@ use super::*;
 use common_proto::agent_gateway_server::AgentGateway;
 use tokio_stream::{wrappers::WatchStream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
+// Only fixed method names and aggregate outcome data leave this process.
+struct Sample(&'static str, std::time::Instant, bool);
+impl Drop for Sample {
+    fn drop(&mut self) {
+        eprintln!(
+            "NAL_RPC method={} success={} elapsed_us={}",
+            self.0,
+            self.2,
+            self.1.elapsed().as_micros()
+        );
+    }
+}
+
+fn health(raw: &str) -> Option<[i64; 7]> {
+    if raw.len() > 128 {
+        return None;
+    }
+    let fields: [i64; 7] = raw
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?
+        .try_into()
+        .ok()?;
+    (fields[..3].iter().all(|n| *n >= 0) && fields.iter().all(|v| v.unsigned_abs() < 253402300800))
+        .then_some(fields)
+}
+
 type Rpc<T> = std::result::Result<Response<T>, Status>;
 fn internal(e: impl std::fmt::Display) -> Status {
     eprintln!("database or server error: {e}");
@@ -100,6 +128,12 @@ impl AgentGateway for App {
         }))
     }
     async fn heartbeat(&self, r: Request<HeartbeatRequest>) -> Rpc<HeartbeatResponse> {
+        let mut sample = Sample("heartbeat", std::time::Instant::now(), false);
+        let metrics = r
+            .metadata()
+            .get("nal-health-v1")
+            .and_then(|x| x.to_str().ok())
+            .and_then(health);
         let host = self.host(&r)?;
         let mut r = r.into_inner();
         if r.nonce.is_empty() || r.nonce.len() > 256 {
@@ -155,11 +189,15 @@ impl AgentGateway for App {
             &r.nonce,
         )
         .map_err(internal)?;
+        let mut status = serde_json::to_value(&r).map_err(internal)?;
+        if let Some(metrics) = metrics {
+            status["telemetry_v1"] = serde_json::json!(metrics);
+        }
         c.execute(
             "UPDATE hosts SET version=?,status=?,seen=?,capabilities_v2=? WHERE id=?",
             params![
                 r.current_version,
-                serde_json::to_string(&r).map_err(internal)?,
+                serde_json::to_string(&status).map_err(internal)?,
                 t,
                 r.capabilities_v2,
                 host
@@ -350,6 +388,7 @@ impl AgentGateway for App {
             .map_err(internal)?;
         let expected_version = Self::available(&c, &host).map_err(internal)?;
         c.commit().map_err(internal)?;
+        sample.2 = true;
         Ok(Response::new(HeartbeatResponse {
             time_token: Some(tok),
             expected_version,
@@ -359,18 +398,29 @@ impl AgentGateway for App {
         }))
     }
     async fn report_events(&self, r: Request<Streaming<EventBatch>>) -> Rpc<EventAck> {
+        let mut sample = Sample("events", std::time::Instant::now(), false);
         let host = self.host(&r)?;
         let mut s = r.into_inner();
         let mut ack = None;
         while let Some(batch) = s.message().await? {
+            let app = self.clone();
+            let id = host.clone();
             ack = Some(
-                self.ingest(&host, batch)
-                    .map_err(|e| Status::failed_precondition(e.to_string()))?,
+                tokio::task::spawn_blocking(move || app.ingest(&id, batch))
+                    .await
+                    .map_err(internal)?
+                    .map_err(|err| {
+                        if err.is::<rusqlite::Error>() {
+                            internal(err)
+                        } else {
+                            Status::failed_precondition("event batch or sequence rejected")
+                        }
+                    })?,
             );
         }
-        Ok(Response::new(
-            ack.ok_or_else(|| Status::invalid_argument("empty stream"))?,
-        ))
+        let ack = ack.ok_or_else(|| Status::invalid_argument("empty stream"))?;
+        sample.2 = true;
+        Ok(Response::new(ack))
     }
     type WatchStream = std::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = std::result::Result<Notification, Status>> + Send>,

@@ -364,7 +364,13 @@ pub fn router(app: App, token: &str) -> Router {
         .layer(middleware::from_fn(response_headers))
 }
 async fn response_headers(req: Request, next: Next) -> Response {
+    let started = std::time::Instant::now();
     let mut response = next.run(req).await;
+    eprintln!(
+        "NAL_HTTP status={} elapsed_us={}",
+        response.status().as_u16(),
+        started.elapsed().as_micros()
+    );
     for (name,value) in [("cache-control","no-store"),("x-content-type-options","nosniff"),
         ("content-security-policy","default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")]{
         response.headers_mut().insert(name,HeaderValue::from_static(value));
