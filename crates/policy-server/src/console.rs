@@ -1626,6 +1626,65 @@ mod tests {
         assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
         Ok(())
     }
+    #[tokio::test]
+    async fn reviewed_version_survives_window_and_only_applied_confirms() -> Result<()> {
+        let f = Fixture::new()?;
+        f.install_policy()?;
+        {
+            let c = f.web.app.conn()?;
+            c.execute("UPDATE hosts SET status=json_object('telemetry_v1',json_array(2,0,0,0,-5,1,unixepoch()))",[])?;
+            c.execute("INSERT INTO jobs(id,kind,input,state,approval_id) VALUES('j','grant',x'00','GrantFailed',?)",[REQUEST])?;
+            audit(&c,json!({"request_id":REQUEST,"job":"j","host":"h","ring":"default","decision":"grant","reviewed_policy":4})).unwrap();
+            for _ in 0..66 {
+                audit(
+                    &c,
+                    json!({"job":"j","host":"h","ring":"default","state":"GrantFailed","error":""}),
+                )
+                .unwrap();
+            }
+        }
+        for (phase, state) in [
+            ("Applied", "Applied"),
+            ("Applying", "Applying"),
+            ("Partial", "Partial"),
+            ("Failed", "Failed"),
+            ("Applied", "private error"),
+        ] {
+            f.web.app.conn()?.execute(
+                "UPDATE apply_receipt SET layer=?,state=?",
+                params![phase, state],
+            )?;
+            let r = operations::trace(
+                State(f.web.clone()),
+                Extension(approver()),
+                Route(REQUEST.into()),
+            )
+            .await
+            .unwrap();
+            let data: Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 65536).await?)?;
+            assert_eq!(data["receipts"].as_array().unwrap().len(), 64);
+            assert_eq!(data["truncated"], true);
+            assert_eq!(data["version"], 4);
+            assert_eq!(data["receipts"][0]["failed"], true);
+            assert_eq!(
+                data["apply"][0]["ok"],
+                i32::from(phase == "Applied" && state == "Applied")
+            );
+            assert!(!data.to_string().contains("private error"));
+        }
+        let r = operations::summary(State(f.web.clone()), Extension(approver()))
+            .await
+            .unwrap();
+        let data: Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 65536).await?)?;
+        for key in ["queue_unknown", "unconfirmed", "errors", "stale"] {
+            assert_eq!(data[key], 1);
+        }
+        assert_eq!(data["backlog"], 0);
+        assert_eq!(data["unknown"], 0);
+        Ok(())
+    }
     #[test]
     fn t19_preview_binds_msi_warning_path_object_args_and_flow() -> Result<()> {
         let fixture = Fixture::new()?;

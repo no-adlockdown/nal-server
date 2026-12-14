@@ -139,8 +139,7 @@ pub(super) async fn trace(
  'requester',json_extract(a.request,'$.user_sid'),'reason',json_extract(a.request,'$.reason'),
  'target',f.target_path,'requested',f.created,'expires',f.exp,'state',a.state,'reviewer',d.actor_sid,
  'note',a.note,'decided',d.decided_at,'kind',j.kind,'job',j.id,'phase',j.state,'version',j.version,
- 'grant',g.state,'apply',(SELECT json_group_array(json_object('phase',layer,'ok',state=layer))
- FROM apply_receipt WHERE host=a.host AND version=j.version AND layer IN ('Prepared','Applying','Applied','Partial','Failed','recovery')))
+ 'grant',g.state)
  FROM approvals a JOIN hosts h ON h.id=a.host LEFT JOIN approval_facts f ON f.approval_id=a.id
  LEFT JOIN decision d ON d.approval_id=a.id LEFT JOIN jobs j ON j.approval_id=a.id
  LEFT JOIN signed_grant g ON g.id=j.id AND g.host=a.host AND g.approval_id=a.id
@@ -159,20 +158,32 @@ pub(super) async fn trace(
         item["note"] = Value::Null;
     }
     let mut receipts = vec![];
-    let mut reviewed = Value::Null;
+    let mut reviewed = None;
+    let mut truncated = false;
     if let Some(job) = item["job"].as_str() {
+        reviewed=c.query_row("SELECT json_extract(CAST(event AS TEXT),'$.reviewed_policy')
+ FROM admin_audit_log INDEXED BY audit_by_job
+ WHERE CASE WHEN json_valid(CAST(event AS TEXT)) THEN json_extract(CAST(event AS TEXT),'$.job') END=?1
+ AND json_extract(CAST(event AS TEXT),'$.request_id')=?2
+ AND json_extract(CAST(event AS TEXT),'$.host')=?3
+ AND json_extract(CAST(event AS TEXT),'$.ring')=?4
+ AND json_extract(CAST(event AS TEXT),'$.decision')='grant'
+ ORDER BY seq LIMIT 1",params![job,id,item["host"].as_str(),item["ring"].as_str()],|r|r.get::<_,Option<u64>>(0)).optional().map_err(db)?.flatten();
         let mut stmt=c.prepare("SELECT seq,event FROM admin_audit_log
  WHERE CASE WHEN json_valid(CAST(event AS TEXT)) THEN json_extract(CAST(event AS TEXT),'$.job') END=?
- ORDER BY seq DESC LIMIT 64").map_err(db)?;
+ ORDER BY seq DESC LIMIT 65").map_err(db)?;
         let mut rows = stmt.query([job]).map_err(db)?;
+        let mut inspected = 0;
         while let Some(row) = rows.next().map_err(db)? {
+            if inspected == 64 {
+                truncated = true;
+                break;
+            }
+            inspected += 1;
             let raw: Vec<u8> = row.get(1).map_err(db)?;
             let e: Value = serde_json::from_slice(&raw).map_err(db)?;
             if e["ring"] != item["ring"] || e["host"] != item["host"] {
                 continue;
-            }
-            if e["request_id"] == id && e["decision"] == "grant" {
-                reviewed = e["reviewed_policy"].clone();
             }
             let r = &e["receipt"];
             if !r.is_null() && (r["request_id"] != id || r["grant_id"] != job) {
@@ -181,12 +192,14 @@ pub(super) async fn trace(
             if e["state"].is_null() {
                 continue;
             }
-            receipts.push(json!({"audit":row.get::<_,i64>(0).map_err(db)?,"received":e["at"],"phase":e["state"],"seq":r["seq"],"occurred":r["occurred_at_unix"],"pid":r["pid"],"failed":e["error"].as_str().is_some_and(|s|!s.is_empty())}));
+            receipts.push(json!({"audit":row.get::<_,i64>(0).map_err(db)?,"received":e["at"],"phase":e["state"],"seq":r["seq"],"occurred":r["occurred_at_unix"],"pid":r["pid"],"failed":e["state"]=="GrantFailed" || r["phase"]=="GrantFailed" || e["error"].as_str().is_some_and(|s|!s.is_empty())}));
         }
     }
-    if let Some(version) = reviewed.as_u64() {
+    item["truncated"] = json!(truncated);
+    item["apply"] = json!([]);
+    if let Some(version) = reviewed.or_else(|| item["version"].as_u64()) {
         item["version"] = json!(version);
-        let raw:String=c.query_row("SELECT json_group_array(json_object('phase',layer,'ok',state=layer)) FROM apply_receipt WHERE host=? AND version=? AND layer IN ('Prepared','Applying','Applied','Partial','Failed','recovery')",params![item["host"].as_str(),version],|r|r.get(0)).map_err(db)?;
+        let raw:String=c.query_row("SELECT json_group_array(json_object('phase',layer,'ok',layer='Applied' AND state='Applied','failed',layer='Failed' OR layer<>state)) FROM apply_receipt WHERE host=? AND version=? AND layer IN ('Prepared','Applying','Applied','Partial','Failed','recovery')",params![item["host"].as_str(),version],|r|r.get(0)).map_err(db)?;
         item["apply"] = serde_json::from_str(&raw).map_err(db)?;
     }
     item["receipts"] = json!(receipts);
@@ -199,9 +212,12 @@ pub(super) async fn summary(State(w): State<Web>, Extension(actor): Extension<Ac
     let raw:String=c.query_row("WITH visible AS (SELECT * FROM hosts WHERE ring IN (SELECT value FROM json_each(?)))
  SELECT json_object('hosts',count(*),'offline',count(*) FILTER(WHERE seen<=unixepoch()-180),
  'unknown',count(*) FILTER(WHERE json_type(status,'$.telemetry_v1') IS NULL),
+ 'unconfirmed',count(*) FILTER(WHERE EXISTS(SELECT 1 FROM json_each(status,'$.telemetry_v1') WHERE key>=3 AND value=0)),
+ 'queue_unknown',count(*) FILTER(WHERE json_extract(status,'$.telemetry_v1[0]')>0 AND json_extract(status,'$.telemetry_v1[1]')=0),
+ 'stale',count(*) FILTER(WHERE EXISTS(SELECT 1 FROM json_each(status,'$.telemetry_v1') WHERE key>=3 AND value>0 AND value<unixepoch()-180)),
  'backlog',count(*) FILTER(WHERE json_extract(status,'$.telemetry_v1[0]')>=3276 OR
- (json_extract(status,'$.telemetry_v1[0]')>0 AND json_extract(status,'$.telemetry_v1[1]')<unixepoch()-60)),
- 'errors',count(*) FILTER(WHERE EXISTS(SELECT 1 FROM json_each(status,'$.telemetry_v1') WHERE key>=3 AND value<unixepoch()-180)),
+ (json_extract(status,'$.telemetry_v1[0]')>0 AND json_extract(status,'$.telemetry_v1[1]') BETWEEN 1 AND unixepoch()-61)),
+ 'errors',count(*) FILTER(WHERE EXISTS(SELECT 1 FROM json_each(status,'$.telemetry_v1') WHERE key>=3 AND value<0)),
  'pending',(SELECT count(*) FROM approvals WHERE state='pending' AND host IN(SELECT id FROM visible)),
  'directory',(SELECT CASE WHEN healthy=1 THEN synced END FROM directory_state WHERE id=1)) FROM visible",[rings],|r|r.get(0)).map_err(db)?;
     Ok(Json(serde_json::from_str::<Value>(&raw).map_err(db)?).into_response())
