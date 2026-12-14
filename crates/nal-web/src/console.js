@@ -51,7 +51,7 @@ async function action(fn) {
   try {
     await fn();
   } catch (e) {
-    report(e.message + " · 입력과 연결을 확인한 뒤 다시 시도하세요.");
+    report(e.message);
   }
 }
 function button(text, fn, parent) {
@@ -310,7 +310,7 @@ async function approvals(p, aclOnly = false) {
             ["reject", "반려"],
           ]
         : [
-            ["grant", "1회 단기 실행"],
+            ["grant", "단기 실행 승인"],
             ["promote", "영구 승격"],
             ["reject", "반려"],
           ],
@@ -402,12 +402,22 @@ async function approvals(p, aclOnly = false) {
           options,
         );
         if (revision !== edits || kind.value !== options.action) return;
+        if (
+          kind.value === "grant" &&
+          !(
+            Number.isSafeInteger(v.layer_diff?.max_uses) &&
+            v.layer_diff.max_uses > 0
+          )
+        )
+          throw Error("사용 한도를 확인할 수 없어 제출을 중단했습니다.");
         facts(out, {
           결정: kind.selectedOptions[0].text,
           대상: a.target_path || a.host,
           영향:
             kind.value === "grant"
-              ? "이 단말에서 1회 실행"
+              ? "이 단말에서 최대 " +
+                v.layer_diff.max_uses +
+                "회 사용 · 실패해도 소진될 수 있음"
               : kind.value === "reject"
                 ? "신청 반려 · 권한 부여 없음"
                 : "정책 검토와 발행 후 적용",
@@ -427,6 +437,9 @@ async function approvals(p, aclOnly = false) {
               !confirm(
                 [
                   kind.selectedOptions[0].text,
+                  kind.value === "grant"
+                    ? "최대 " + v.layer_diff.max_uses + "회 사용"
+                    : "범위를 다시 확인하세요.",
                   a.host,
                   a.target_path || a.id,
                   note.value,
@@ -435,15 +448,28 @@ async function approvals(p, aclOnly = false) {
               )
             )
               return;
-            const j = await api(
-              "approvals/" + encodeURIComponent(a.id) + "/decision",
-              {
-                decision: kind.value,
-                reason: note.value,
-                preview_digest: v.preview_digest,
-              },
-              headers,
-            );
+            let j;
+            try {
+              j = await api(
+                "approvals/" + encodeURIComponent(a.id) + "/decision",
+                {
+                  decision: kind.value,
+                  reason: note.value,
+                  preview_digest: v.preview_digest,
+                },
+                headers,
+              );
+            } catch (error) {
+              out.replaceChildren();
+              el(
+                "strong",
+                "결정 결과 확인 필요 · 재제출 전에 지원번호로 현재 상태를 확인하세요.",
+                out,
+              );
+              el("p", error.message, out);
+              support(out, a.id);
+              return;
+            }
             for (const n of box.querySelectorAll("input,select,button"))
               n.disabled = true;
             box.querySelector("summary").textContent =
@@ -451,7 +477,12 @@ async function approvals(p, aclOnly = false) {
             out.replaceChildren();
             el("strong", "결정 접수 · " + phase(j.state), out);
             support(out, a.id);
-            button("작업 상태 조회", async () => jobStatus(out, j.job_id), out);
+            if (j.job_id && j.state !== "rejected")
+              button(
+                "작업 상태 조회",
+                async () => jobStatus(out, j.job_id),
+                out,
+              );
           },
           out,
         );
@@ -792,11 +823,12 @@ async function policy(p) {
                 발행: phase(published.state),
                 버전: published.version,
               });
-              button(
-                "적용 상태 확인",
-                async () => jobStatus(box, published.job_id),
-                box,
-              );
+              if (published.job_id)
+                button(
+                  "적용 상태 확인",
+                  async () => jobStatus(box, published.job_id),
+                  box,
+                );
             },
             box,
           );
@@ -880,6 +912,47 @@ function panel(parent) {
   n.className = "panel";
   return n;
 }
+function nextAction(r) {
+  if (r.state === "pending")
+    return "검토 대기 중입니다. 결재함에서 대상과 사유를 확인하세요. 실행은 아직 예정되지 않았습니다.";
+  if (r.state === "rejected" || r.kind === "reject")
+    return "반려되어 권한이 부여되지 않았습니다. 요청자에게 반려 사유를 안내하세요.";
+  if (r.phase === "Expired" || r.state === "expired")
+    return "권한이 만료되었습니다. 여전히 필요한 경우 새 신청을 안내하세요.";
+  if (
+    r.phase === "Failed" ||
+    r.apply.some((x) => x.failed || x.phase === "Partial")
+  )
+    return "변경을 확대하지 마세요. 단말 적용 상태와 복구 정책을 확인하세요.";
+  if (r.kind === "acl" || r.kind === "promote") {
+    if (r.apply.some((x) => x.ok))
+      return "정책 적용을 확인했습니다. 별도 단기 실행 영수증이 필요하지 않습니다.";
+    if (r.phase === "AwaitingPublication")
+      return "정책 발행 화면에서 승인된 변경을 반영한 후 독립 검토를 요청하세요.";
+    return "정책 발행 및 단말 적용 상태를 확인하세요. 별도 단기 실행 영수증이 필요하지 않습니다.";
+  }
+  if (r.kind !== "grant")
+    return "확인된 작업 정보가 없습니다. 요청 상태를 다시 조회하세요.";
+  switch (r.phase) {
+    case "Queued":
+    case "Signed":
+      return "단기 실행 권한 준비 중 · 서명과 전달을 기다리세요. 결재 시점의 정책 적용은 새 권한의 전달을 뜻하지 않습니다.";
+    case "Delivered":
+      return "단기 권한 전달 후 설치 확인 대기 · 지연 시 단말 연결과 마지막 동기화를 확인하세요.";
+    case "GrantInstalled":
+      return "권한 설치 확인 · 사용자가 트레이에서 승인된 항목을 실행할 수 있습니다.";
+    case "GrantFailed":
+      return "실행 실패 · 사용 횟수와 대상 변경 여부를 확인하세요.";
+    case "GrantConsumed":
+      return r.receipts.some(
+        (x) => !x.failed && x.phase === "GrantConsumed" && x.pid,
+      )
+        ? "프로세스 시작 기록이 있습니다. 종료 결과는 사용자에게 확인하세요."
+        : "권한 사용 확인 · 시작 결과가 없어 단말과 영수증 동기화를 확인해야 합니다.";
+    default:
+      return "단기 권한의 최신 단계를 확인하세요.";
+  }
+}
 function support(parent, initial = "") {
   const wrap = panel(parent),
     line = el("div", null, wrap);
@@ -911,7 +984,19 @@ function support(parent, initial = "") {
         "결정 사유": r.note || "정보 없음 또는 제한됨",
         "결재 시각": when(r.decided),
       });
-      el("h2", "정책과 실행 권한", out);
+      el("strong", nextAction(r), out);
+      if (!r.kind || r.kind === "reject") {
+        out.tabIndex = -1;
+        out.focus();
+        return;
+      }
+      el(
+        "h2",
+        r.kind === "grant"
+          ? "결재 시점의 정책과 새 단기 권한"
+          : "변경한 정책의 적용 상태",
+        out,
+      );
       facts(out, {
         작업: r.job,
         "진행 상태": phase(r.phase),
@@ -926,8 +1011,13 @@ function support(parent, initial = "") {
                   : phase(x.phase),
             )
             .join(" / ") || "영수증 없음",
-        "단기 권한": phase(r.grant),
+        ...(r.kind === "grant" ? { "단기 권한 서명": phase(r.grant) } : {}),
       });
+      if (r.kind !== "grant") {
+        out.tabIndex = -1;
+        out.focus();
+        return;
+      }
       el("h2", "단말 영수증 · 최신순", out);
       if (r.truncated)
         el(
@@ -936,11 +1026,7 @@ function support(parent, initial = "") {
           out,
         );
       if (!r.receipts.length)
-        el(
-          "p",
-          "실행 결과 정보 없음 · 연결과 마지막 동기화를 확인하세요.",
-          out,
-        );
+        el("p", "현재 표시할 단기 권한 영수증이 없습니다.", out);
       for (const x of r.receipts) {
         const label = x.failed
           ? "실행 실패 · 권한 소진 여부를 확인하세요"
