@@ -1443,3 +1443,179 @@ async fn recovery_drill() -> Result<()> {
     }
     Ok(())
 }
+
+/// Scheduler latency is included. Missing ACKs, duplicates and invisible events fail the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "1000 loopback mTLS clients, 120 seconds, requires file descriptor limit > 2048"]
+async fn transport_load() -> Result<()> {
+    use std::time::Instant;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    keys::init(&dir.join("keys"), &dir.join("offline"), "localhost")?;
+    fs::write(dir.join("directory.json"), "[]")?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let grpc = a.local_addr()?.to_string();
+    let admin = b.local_addr()?.to_string();
+    let url = format!("localhost:{}", b.local_addr()?.port());
+    drop((a, b));
+    let _server = start(dir, &grpc, &admin)?;
+    ready(dir, &url).await?;
+    let ca = fs::read(dir.join("keys/ca.pem"))?;
+    let mut guest = connect(&grpc, &ca, None).await?;
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let tokens = policy_server::App::open(&dir.join("db"), &dir.join("keys"))?;
+    let mut clients = Vec::new();
+    let mut ids = std::collections::HashMap::new();
+    for n in 0..1000 {
+        let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+        let mut req = X509Req::builder()?;
+        req.set_pubkey(&key)?;
+        req.sign(&key, MessageDigest::sha256())?;
+        let Some(enroll_response::Result::Credentials(creds)) = guest
+            .enroll(EnrollRequest {
+                token: tokens.token()?,
+                hostname: format!("demo-{n}"),
+                csr: req.build().to_der()?,
+                ..Default::default()
+            })
+            .await?
+            .into_inner()
+            .result
+        else {
+            anyhow::bail!("enrollment")
+        };
+        ids.insert(creds.host_id, n as u64);
+        clients.push(
+            connect(
+                &grpc,
+                &ca,
+                Some(Identity::from_pem(
+                    creds.certificate,
+                    key.private_key_to_pem_pkcs8()?,
+                )),
+            )
+            .await?,
+        );
+    }
+    drop(tokens);
+    let query = |path: &str, login: bool| -> Result<Value> {
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--max-time",
+            "5",
+            "--noproxy",
+            "*",
+            "--cacert",
+        ])
+        .arg(dir.join("keys/ca.pem"))
+        .arg("-b")
+        .arg(dir.join("session"))
+        .arg("-c")
+        .arg(dir.join("session"));
+        if login {
+            cmd.args([
+                "-H",
+                &format!("Origin: https://{url}"),
+                "-H",
+                "Sec-Fetch-Site: same-origin",
+                "-H",
+                "content-type: application/json",
+                "--data",
+                &json!({"token":PASSWORD}).to_string(),
+            ]);
+        }
+        let response = cmd.arg(format!("https://{url}/api/v2/{path}")).output()?;
+        ensure!(response.status.success(), "console request failed");
+        Ok(serde_json::from_slice(&response.stdout)?)
+    };
+    query("auth/login", true)?;
+    let seconds: u64 = std::env::var("NAL_TEST_SECONDS")
+        .unwrap_or_else(|_| "120".into())
+        .parse()?;
+    ensure!((10..=3600).contains(&seconds) && seconds % 10 == 0);
+    let total = seconds * 100;
+    let start = Instant::now() + Duration::from_millis(100);
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, mut client) in clients.into_iter().enumerate() {
+        tasks.spawn(async move {
+            let mut previous = vec![0; 32];
+            let mut delays = vec![];
+            for seq in 1..=seconds / 10 {
+                let due = start + Duration::from_millis(((seq - 1) * 1000 + i as u64) * 10);
+                tokio::time::sleep_until(due.into()).await;
+                let mut batch = EventBatch {
+                    first_seq: seq,
+                    prev_hash: previous,
+                    events: vec![Event {
+                        sequence: seq,
+                        timestamp: now(),
+                        path: "setup.msi".into(),
+                        event_id: 8006,
+                        provider: "Microsoft-Windows-AppLocker".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                batch.batch_hash = common_crypto::batch_digest(&batch).to_vec();
+                previous = batch.batch_hash.clone();
+                let ack = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    client.report_events(tokio_stream::iter([batch])),
+                )
+                .await??
+                .into_inner();
+                ensure!(
+                    ack.last_seq == seq && ack.ack_hash == previous,
+                    "wrong acknowledgement"
+                );
+                delays.push(due.elapsed().as_micros());
+            }
+            Ok::<_, anyhow::Error>(delays)
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut visible = vec![];
+    let mut polls = 0;
+    while seen.len() < total as usize && start.elapsed() < Duration::from_secs(seconds + 10) {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let page = query("events?limit=100&target=setup&outcome=audit", false)?;
+        polls += 1;
+        for item in page["items"].as_array().unwrap() {
+            let host = ids[item["host"].as_str().unwrap()];
+            let seq = item["event"]["sequence"].as_u64().unwrap();
+            if seen.insert((host, seq)) {
+                let due = start + Duration::from_millis(((seq - 1) * 1000 + host) * 10);
+                visible.push(due.elapsed().as_micros());
+            }
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let mut acked = vec![];
+    while let Some(result) = tasks.join_next().await {
+        acked.extend(result??);
+    }
+    visible.sort_unstable();
+    acked.sort_unstable();
+    let stored = rusqlite::Connection::open(dir.join("db"))?.query_row(
+        "SELECT count(*) FROM audit_events",
+        [],
+        |r| r.get::<_, u64>(0),
+    )?;
+    println!("planned={total} stored={stored} acked={} visible={} polls={polls} elapsed={elapsed:.3} eps={:.3}",acked.len(),visible.len(),total as f64/elapsed);
+    assert_eq!(stored, total);
+    assert_eq!(acked.len(), total as usize);
+    assert_eq!(visible.len(), total as usize);
+    let p95 = total as usize * 95 / 100 - 1;
+    println!(
+        "scheduled_to_ack_us={} scheduled_to_filtered_read_us={} max_read_us={}",
+        acked[p95],
+        visible[p95],
+        visible.last().unwrap()
+    );
+    assert!(visible[p95] <= 60_000_000);
+    Ok(())
+}
