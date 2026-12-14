@@ -1510,6 +1510,11 @@ mod tests {
                 "INSERT INTO audit_events VALUES('h',1,?,zeroblob(32))",
                 [e.to_string()],
             )?;
+            let gap = json!({"sequence":2,"provider":"NAL.Telemetry","event_id":1,"timestamp":now(),"received_at":now(),"path":"Microsoft-Windows-AppLocker/MSI and Script"});
+            c.execute(
+                "INSERT INTO audit_events VALUES('h',2,?,zeroblob(32))",
+                [gap.to_string()],
+            )?;
             c.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512) INSERT INTO audit_events SELECT 'x',i,?,zeroblob(32) FROM n",[e.to_string()])?;
         }
         let status = std::process::Command::new("python3")
@@ -1717,6 +1722,59 @@ mod tests {
         }
         assert_eq!(data["backlog"], 0);
         assert_eq!(data["unknown"], 0);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn event_horizon_filters_by_server_time_without_deleting_acks() -> Result<()> {
+        let mut f = Fixture::new()?;
+        assert!(f.web.app.clone().with_event_view_days(0).is_err());
+        f.web.app = f.web.app.with_event_view_days(1)?;
+        {
+            let c = f.web.app.conn()?;
+            for (i, t) in [None, Some(now() - 90000), Some(now())]
+                .into_iter()
+                .enumerate()
+            {
+                let e = json!({"sequence":i+1,"provider":"NAL.Telemetry","event_id":1,"timestamp":now(),"received_at":t,"path":"Microsoft-Windows-AppLocker/MSI and Script"});
+                c.execute(
+                    "INSERT INTO audit_events VALUES('h',?,?,zeroblob(32))",
+                    params![i + 1, e.to_string()],
+                )?;
+            }
+        }
+        let response = operations::events(
+            State(f.web.clone()),
+            Extension(approver()),
+            Query(Default::default()),
+        )
+        .await
+        .unwrap();
+        let page: Value =
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["outcome"], "gap");
+        assert_eq!(
+            page["items"][0]["event"]["path"],
+            "AppLocker · MSI / Script"
+        );
+        assert_eq!(
+            crate::admin::events(State(f.web.app.clone()))
+                .await
+                .unwrap()
+                .0
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            f.web
+                .app
+                .read()?
+                .query_row("SELECT count(*) FROM audit_events", [], |r| r
+                    .get::<_, usize>(0))?,
+            3
+        );
         Ok(())
     }
     #[test]

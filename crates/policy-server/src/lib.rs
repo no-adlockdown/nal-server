@@ -24,6 +24,7 @@ pub fn now() -> i64 {
 }
 #[derive(Clone)]
 pub struct App {
+    event_view_days: Option<u32>,
     downloads: Arc<console::Downloads>,
     sync: Arc<tokio::sync::Mutex<()>>,
     db: Arc<Mutex<Connection>>,
@@ -78,6 +79,7 @@ impl App {
             r.get(0)
         })?;
         Ok(Self {
+            event_view_days: None,
             downloads: Arc::default(),
             readers: Arc::new(readers),
             sync: Arc::default(),
@@ -85,6 +87,18 @@ impl App {
             keys: Arc::new(keys),
             changes: tokio::sync::watch::channel(version).0,
         })
+    }
+    /// Optional online access horizon. The immutable ACK ledger remains intact.
+    pub fn with_event_view_days(mut self, days: u32) -> Result<Self> {
+        ensure!(
+            (1..=3650).contains(&days),
+            "NAL_EVENT_VIEW_DAYS must be 1..3650"
+        );
+        self.event_view_days = Some(days);
+        Ok(self)
+    }
+    fn event_cutoff(&self) -> Option<i64> {
+        self.event_view_days.map(|d| now() - i64::from(d) * 86400)
     }
     pub fn start_workers(&self) {
         let monitor = self.clone();

@@ -20,6 +20,7 @@ fn classify(provider: &str, id: u64) -> &'static str {
         ("Microsoft-Windows-AppLocker", 8004 | 8007)
         | ("Microsoft-Windows-CodeIntegrity", 3077)
         | ("NAL.Broker", 1001) => "blocked",
+        ("NAL.Telemetry", 1) => "gap",
         ("NAL.Broker", 1002 | 1004) => "attempt",
         ("Microsoft-Windows-Security-Auditing", 4688) => "created",
         _ => "unknown",
@@ -75,6 +76,7 @@ pub(super) async fn events(
         .map_err(db)?;
     let mut items = vec![];
     let query = q.target.to_lowercase();
+    let cutoff = w.app.event_cutoff();
     let mut bytes = 0usize;
     while let Some(row) = rows.next().map_err(db)? {
         let id: i64 = row.get(0).map_err(db)?;
@@ -85,6 +87,9 @@ pub(super) async fn events(
         }
         bytes += data.len();
         let e: Value = serde_json::from_str(&data).map_err(db)?;
+        if cutoff.is_some_and(|min| e["received_at"].as_i64().is_none_or(|t| t < min)) {
+            continue;
+        }
         let name: String = row.get(2).map_err(db)?;
         let host: String = row.get(1).map_err(db)?;
         let outcome = classify(
@@ -107,6 +112,18 @@ pub(super) async fn events(
             .chars()
             .take(256)
             .collect::<String>();
+        let file = if outcome == "gap" {
+            match e["path"].as_str() {
+                Some("Microsoft-Windows-AppLocker/EXE and DLL") => "AppLocker · EXE / DLL",
+                Some("Microsoft-Windows-AppLocker/MSI and Script") => "AppLocker · MSI / Script",
+                Some("Microsoft-Windows-CodeIntegrity/Operational") => "코드 무결성",
+                Some("Security") => "보안",
+                _ => "채널 미확인",
+            }
+            .to_owned()
+        } else {
+            file
+        };
         if ![&name, &host, &file]
             .iter()
             .any(|v| v.to_lowercase().contains(&query))
@@ -122,7 +139,10 @@ pub(super) async fn events(
             break;
         }
     }
-    Ok(Json(json!({"items":items,"next_cursor":next,"as_of":now()})).into_response())
+    Ok(
+        Json(json!({"items":items,"next_cursor":next,"as_of":now(),"received_since":cutoff}))
+            .into_response(),
+    )
 }
 
 pub(super) async fn trace(

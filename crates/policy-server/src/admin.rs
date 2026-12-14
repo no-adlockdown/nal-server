@@ -85,14 +85,19 @@ async fn hosts(State(a): State<App>) -> Api {
     .map(Json)
     .map_err(error)
 }
-async fn events(State(a): State<App>) -> Api {
-    list(
+pub(crate) async fn events(State(a): State<App>) -> Api {
+    // The legacy endpoint remains limited to the most recent 1,000 rows.
+    let cutoff = a.event_cutoff();
+    let mut result = list(
         &a,
         "SELECT json_object('host',host,'event',json(data),'batch_hash',hex(batch_hash))
         FROM audit_events ORDER BY rowid DESC LIMIT 1000",
     )
-    .map(Json)
-    .map_err(error)
+    .map_err(error)?;
+    if let (Some(items), Some(min)) = (result.as_array_mut(), cutoff) {
+        items.retain(|v| v["event"]["received_at"].as_i64().is_some_and(|t| t >= min));
+    }
+    Ok(Json(result))
 }
 async fn principals(State(a): State<App>) -> Api {
     list(&a, "SELECT data FROM ad_principals ORDER BY dn")
