@@ -1191,3 +1191,179 @@ async fn t17_ldaps_password_bind_certificate_and_role_revocation() -> Result<()>
     assert_eq!(request("me", None, csrf)?.0, 401);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "isolated backup and failback drill; requires Python 3.11+"]
+async fn recovery_drill() -> Result<()> {
+    use std::time::Instant;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let keys = dir.join("keys");
+    keys::init(&keys, &dir.join("offline"), "localhost")?;
+    fs::write(dir.join("directory.json"), "[]")?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let grpc = a.local_addr()?.to_string();
+    let admin = b.local_addr()?.to_string();
+    let url = format!("localhost:{}", b.local_addr()?.port());
+    drop((a, b));
+    let mut server = start(dir, &grpc, &admin)?;
+    ready(dir, &url).await?;
+    let ca = fs::read(keys.join("ca.pem"))?;
+    let mut guest = connect(&grpc, &ca, None).await?;
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    let mut req = X509Req::builder()?;
+    req.set_pubkey(&key)?;
+    req.sign(&key, MessageDigest::sha256())?;
+    let token = rest(dir, &url, "POST", "tokens", None)?["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let Some(enroll_response::Result::Credentials(creds)) = guest
+        .enroll(EnrollRequest {
+            token,
+            hostname: "demo".into(),
+            csr: req.build().to_der()?,
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .result
+    else {
+        anyhow::bail!("enrollment")
+    };
+    let mut prev = vec![0; 32];
+    let stale = rest(dir, &url, "POST", "tokens", None)?["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let snapshot = |args: &[&str]| -> Result<String> {
+        let result = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../deploy/snapshot.py"
+            ))
+            .args(args)
+            .current_dir(dir)
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(String::from_utf8(result.stdout)?.trim().to_string())
+    };
+    for seq in 1..=2 {
+        let mut client = connect(
+            &grpc,
+            &ca,
+            Some(Identity::from_pem(
+                creds.certificate.clone(),
+                key.private_key_to_pem_pkcs8()?,
+            )),
+        )
+        .await?;
+        let mut batch = EventBatch {
+            first_seq: seq,
+            prev_hash: prev,
+            events: vec![Event {
+                sequence: seq,
+                timestamp: now(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        batch.batch_hash = common_crypto::batch_digest(&batch).to_vec();
+        prev = client
+            .report_events(tokio_stream::iter([batch.clone()]))
+            .await?
+            .into_inner()
+            .ack_hash;
+        assert_eq!(
+            rest(
+                dir,
+                &url,
+                "POST",
+                "policies",
+                Some(&json!(Policy::default()).to_string())
+            )?["version"],
+            seq
+        );
+        let copy = format!("copy-{seq}");
+        let began = Instant::now();
+        let saved = snapshot(&["backup", "db", &copy])?;
+        let (sha, _) = saved.split_once(' ').unwrap();
+        drop(server);
+        let down = Instant::now();
+        let floor = snapshot(&["checkpoint", "db"])?;
+        fs::rename(dir.join("db"), dir.join(format!("old-{seq}")))?;
+        for suffix in ["-wal", "-shm"] {
+            let path = dir.join(format!("db{suffix}"));
+            if path.exists() {
+                fs::rename(path, dir.join(format!("old-{seq}{suffix}")))?;
+            }
+        }
+        assert!(snapshot(&["restore", &copy, "db", "bad", &floor]).is_err());
+        assert!(snapshot(&["restore", &copy, "db", sha, "stale"]).is_err());
+        snapshot(&["restore", &copy, "db", sha, &floor])?;
+        assert!(snapshot(&["restore", &copy, "db", sha, &floor]).is_err());
+        server = start(dir, &grpc, &admin)?;
+        ready(dir, &url).await?;
+        let mut resumed = connect(
+            &grpc,
+            &ca,
+            Some(Identity::from_pem(
+                creds.certificate.clone(),
+                key.private_key_to_pem_pkcs8()?,
+            )),
+        )
+        .await?;
+        assert_eq!(
+            resumed
+                .report_events(tokio_stream::iter([batch]))
+                .await?
+                .into_inner()
+                .ack_hash,
+            prev
+        );
+        assert_eq!(
+            rest(dir, &url, "GET", "events", None)?
+                .as_array()
+                .unwrap()
+                .len(),
+            seq as usize
+        );
+        assert!(matches!(
+            resumed
+                .get_bundle(GetBundleRequest {
+                    current_version: seq
+                })
+                .await?
+                .into_inner()
+                .result,
+            Some(get_bundle_response::Result::NotModified(true))
+        ));
+        let db = rusqlite::Connection::open(dir.join("db"))?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM bootstrap_tokens WHERE hash=?",
+                [openssl::sha::sha256(stale.as_bytes())],
+                |r| r.get::<_, usize>(0)
+            )?,
+            0
+        );
+        drop(db);
+        println!(
+            "transition={seq} snapshot_age_ms={} reconnect_ms={}",
+            down.duration_since(began).as_millis(),
+            down.elapsed().as_millis()
+        );
+    }
+    Ok(())
+}
