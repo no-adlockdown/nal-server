@@ -30,6 +30,28 @@ fn health(raw: &str) -> Option<[i64; 7]> {
         .then_some(fields)
 }
 
+// Keep slow durable writes from filling the blocking pool. The job owns its
+// permit until the database call returns, even if its RPC is cancelled.
+async fn run_ingest(
+    slots: Arc<tokio::sync::Semaphore>,
+    job: impl FnOnce() -> Result<EventAck> + Send + 'static,
+) -> std::result::Result<EventAck, Status> {
+    let permit = slots.acquire_owned().await.map_err(internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|err| {
+        if err.is::<rusqlite::Error>() {
+            internal(err)
+        } else {
+            Status::failed_precondition("event batch or sequence rejected")
+        }
+    })
+}
+
 type Rpc<T> = std::result::Result<Response<T>, Status>;
 fn internal(e: impl std::fmt::Display) -> Status {
     eprintln!("database or server error: {e}");
@@ -405,18 +427,8 @@ impl AgentGateway for App {
         while let Some(batch) = s.message().await? {
             let app = self.clone();
             let id = host.clone();
-            ack = Some(
-                tokio::task::spawn_blocking(move || app.ingest(&id, batch))
-                    .await
-                    .map_err(internal)?
-                    .map_err(|err| {
-                        if err.is::<rusqlite::Error>() {
-                            internal(err)
-                        } else {
-                            Status::failed_precondition("event batch or sequence rejected")
-                        }
-                    })?,
-            );
+            ack =
+                Some(run_ingest(self.ingest_slots.clone(), move || app.ingest(&id, batch)).await?);
         }
         let ack = ack.ok_or_else(|| Status::invalid_argument("empty stream"))?;
         sample.2 = true;
@@ -815,6 +827,30 @@ fn accept_grants(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn cancelled_stream_retains_slot_until_blocking_write_finishes() -> Result<()> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let call = tokio::spawn(run_ingest(slots.clone(), move || {
+            let _ = started.send(());
+            blocked.recv_timeout(std::time::Duration::from_secs(5))?;
+            Ok(EventAck::default())
+        }));
+        wait.await?;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(slots.try_acquire().is_err());
+        resume.send(())?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_ingest(slots.clone(), || Ok(EventAck::default())),
+        )
+        .await??;
+        assert_eq!(slots.available_permits(), 1);
+        Ok(())
+    }
+
     #[test]
     fn heartbeat_quotas_reset_per_host_and_minute() -> anyhow::Result<()> {
         let c = Connection::open_in_memory()?;
