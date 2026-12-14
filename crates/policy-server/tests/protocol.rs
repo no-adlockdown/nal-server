@@ -1295,6 +1295,50 @@ async fn recovery_drill() -> Result<()> {
             )?["version"],
             seq
         );
+        // Keep an authentic older snapshot. Only the role and signed revocation
+        // state change between this checkpoint and the snapshot we restore.
+        use prost::Message;
+        let db_path = dir.join("db");
+        let old = format!("prior-{seq}");
+        let mut db = rusqlite::Connection::open(&db_path)?;
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO role_binding VALUES('demo','Auditor','default')",
+            [],
+        )?;
+        tx.execute("INSERT INTO admin_session VALUES(randomblob(32),'demo',randomblob(32),?1,?1,'demo','Auditor','[]')",[now()+3600])?;
+        let prev_hash:Vec<u8>=tx.query_row("SELECT coalesce((SELECT hash FROM admin_audit_log ORDER BY seq DESC LIMIT 1),zeroblob(32))",[],|r|r.get(0))?;
+        let event =
+            serde_json::to_vec(&json!({"ring":"default","version":seq,"observed":"Applied"}))?;
+        let head = openssl::sha::sha256(&[prev_hash.as_slice(), event.as_slice()].concat());
+        tx.execute(
+            "INSERT INTO admin_audit_log(event,prev_hash,hash) VALUES(?,?,?)",
+            rusqlite::params![event, prev_hash, head],
+        )?;
+        let receipt = format!("synthetic-{seq}").into_bytes();
+        tx.execute(
+            "INSERT INTO apply_receipt VALUES(?,?,'Applied',?,'Applied')",
+            rusqlite::params![creds.host_id, seq, receipt],
+        )?;
+        tx.commit()?;
+        let prior = snapshot(&["backup", "db", &old])?;
+        let (prior_sha, prior_floor) = prior.split_once(' ').unwrap();
+        db.execute("DELETE FROM role_binding WHERE group_sid='demo'", [])?;
+        drop(db);
+        let root = ed25519_dalek::SigningKey::from_bytes(
+            &fs::read(dir.join("offline/root.key"))?.try_into().unwrap(),
+        );
+        let signed = common_crypto::sign_revocation_set(
+            &root,
+            &m2::RevocationSet {
+                epoch: seq,
+                revoked_key_ids: (1..=seq).map(|v| v.to_string()).collect(),
+                issued_at_unix: now() as u64 - 1,
+                expires_at_unix: now() as u64 + 3600,
+            },
+        )?
+        .encode_to_vec();
+        policy_server::App::open(&db_path, &keys)?.register_revocations(&signed)?;
         let copy = format!("copy-{seq}");
         let began = Instant::now();
         let saved = snapshot(&["backup", "db", &copy])?;
@@ -1311,6 +1355,10 @@ async fn recovery_drill() -> Result<()> {
         }
         assert!(snapshot(&["restore", &copy, "db", "bad", &floor]).is_err());
         assert!(snapshot(&["restore", &copy, "db", sha, "stale"]).is_err());
+        assert_ne!(prior_floor, floor);
+        let err = snapshot(&["restore", &old, "db", prior_sha, &floor]).unwrap_err();
+        assert!(err.to_string().contains("external checkpoint mismatch"));
+        assert!(!db_path.exists());
         snapshot(&["restore", &copy, "db", sha, &floor])?;
         assert!(snapshot(&["restore", &copy, "db", sha, &floor]).is_err());
         server = start(dir, &grpc, &admin)?;
@@ -1357,6 +1405,34 @@ async fn recovery_drill() -> Result<()> {
                 |r| r.get::<_, usize>(0)
             )?,
             0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM role_binding", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM admin_session", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT raw FROM revocations WHERE epoch=?", [seq], |r| r
+                .get::<_, Vec<u8>>(0))?,
+            signed
+        );
+        assert_eq!(
+            db.query_row("SELECT hash FROM admin_audit_log WHERE seq=?", [seq], |r| r
+                .get::<_, Vec<u8>>(0))?,
+            head
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT observed FROM apply_receipt WHERE version=?",
+                [seq],
+                |r| r.get::<_, Vec<u8>>(0)
+            )?,
+            receipt
         );
         drop(db);
         println!(
