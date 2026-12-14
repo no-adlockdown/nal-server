@@ -221,3 +221,135 @@ a {
 label:has(textarea) {
   margin-top: 18px;
 }
+
+:focus-visible {
+  outline: 3px solid #00675e;
+  outline-offset: 3px;
+}
+header :focus-visible {
+  outline-color: white;
+}
+section,
+details,
+summary,
+header,
+main,
+button {
+  overflow-wrap: anywhere;
+}
+section {
+  overflow: visible;
+}
+input,
+select,
+textarea,
+label {
+  max-width: 100%;
+  min-width: 0;
+}
+.actions {
+  align-items: end;
+}
+.actions label {
+  flex: 1 1 16rem;
+  margin: 0;
+}
+.metrics,
+.filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.metrics > * {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  text-align: left;
+  background: white;
+  border: 1px solid #c5d5d4;
+  border-radius: 9px;
+  padding: 16px;
+  margin: 0;
+}
+.metrics span {
+  grid-column: 1/-1;
+  font-weight: 600;
+}
+.metrics strong {
+  font-size: 30px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+.metrics small {
+  align-self: end;
+}
+.metrics button {
+  background: #00675e;
+  color: white;
+}
+.metrics button:hover {
+  background: #004740;
+}
+.panel h2:first-child {
+  margin-top: 0;
+}
+.panel p {
+  color: #394e5b;
+}
+summary {
+  line-height: 1.8;
+}
+summary + * {
+  margin-top: 12px;
+}
+details[open] > summary {
+  color: #00554d;
+}
+#status:not(:empty) {
+  max-width: min(90vw, 44rem);
+  width: max-content;
+  z-index: 2;
+}
+@media (max-width: 720px) {
+  nav {
+    flex-wrap: wrap;
+  }
+  nav button {
+    padding: 8px;
+    margin: 0;
+  }
+  header div {
+    text-align: right;
+    font-size: 13px;
+  }
+  header strong {
+    min-width: 6rem;
+  }
+  .metrics {
+    grid-template-columns: 1fr 1fr;
+  }
+  .metrics > * {
+    padding: 10px;
+    grid-template-columns: 1fr;
+  }
+  dl {
+    grid-template-columns: minmax(72px, 31%) minmax(0, 1fr);
+  }
+  .panel,
+  details {
+    padding: 12px;
+  }
+  button + button {
+    margin-left: 0;
+  }
+}
+@media (forced-colors: active) {
+  nav button[aria-current="true"] {
+    border: 2px solid Highlight;
+    text-decoration: underline;
+  }
+  :focus-visible {
+    outline-color: Highlight;
+  }
+}
