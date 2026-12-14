@@ -1560,7 +1560,11 @@ async fn transport_load() -> Result<()> {
             ]);
         }
         let response = cmd.arg(format!("https://{url}/api/v2/{path}")).output()?;
-        ensure!(response.status.success(), "console request failed");
+        ensure!(
+            response.status.success(),
+            "console request failed (curl {:?})",
+            response.status.code()
+        );
         Ok(serde_json::from_slice(&response.stdout)?)
     };
     query("auth/login", true)?;
@@ -1625,25 +1629,52 @@ async fn transport_load() -> Result<()> {
     let mut visible = vec![];
     let mut polls = 0;
     let mut peak_pending = 0;
+    let mut continuations = 0;
+    let limit: u64 = std::env::var("NAL_TEST_PAGE_SIZE")
+        .unwrap_or_else(|_| "100".into())
+        .parse()?;
+    ensure!((25..=100).contains(&limit));
+    let filter = format!("events?limit={limit}&target=setup&outcome=audit");
     while seen.len() < total as usize && start.elapsed() < Duration::from_secs(seconds + 10) {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let page = query("events?limit=100&target=setup&outcome=audit", false)?;
-        polls += 1;
-        let scheduled =
-            ((start.elapsed().as_nanos() * u128::from(rate) / 1_000_000_000) as u64 + 1).min(total);
-        peak_pending = peak_pending.max(scheduled.saturating_sub(accepted.load(Ordering::Relaxed)));
-        for item in page["items"].as_array().unwrap() {
-            let host = ids[item["host"].as_str().unwrap()];
-            let seq = item["event"]["sequence"].as_u64().unwrap();
-            if seen.insert((host, seq)) {
-                let index = (seq - 1) * 1000 + host;
-                ensure!(
-                    index < total && item["event"]["received_at"].is_i64(),
-                    "unexpected event"
-                );
-                let due = start + offset(index);
-                visible.push(due.elapsed().as_micros());
+        // In this isolated DB all rows match the same filter and are append-only.
+        // Follow older pages to the previous poll's overlap before reading the head again.
+        let mut path = filter.clone();
+        let mut cursor = i64::MAX;
+        loop {
+            let page = query(&path, false)?;
+            let mut overlap = false;
+            polls += 1;
+            let scheduled =
+                ((start.elapsed().as_nanos() * u128::from(rate) / 1_000_000_000) as u64 + 1)
+                    .min(total);
+            peak_pending =
+                peak_pending.max(scheduled.saturating_sub(accepted.load(Ordering::Relaxed)));
+            for item in page["items"].as_array().unwrap() {
+                let host = ids[item["host"].as_str().unwrap()];
+                let seq = item["event"]["sequence"].as_u64().unwrap();
+                if seen.insert((host, seq)) {
+                    let index = (seq - 1) * 1000 + host;
+                    ensure!(
+                        index < total && item["event"]["received_at"].is_i64(),
+                        "unexpected event"
+                    );
+                    let due = start + offset(index);
+                    visible.push(due.elapsed().as_micros());
+                } else {
+                    overlap = true;
+                }
             }
+            if overlap || start.elapsed() >= Duration::from_secs(seconds + 10) {
+                break;
+            }
+            let Some(next) = page["next_cursor"].as_i64() else {
+                break;
+            };
+            ensure!(next > 0 && next < cursor, "invalid event cursor");
+            cursor = next;
+            continuations += 1;
+            path = format!("{filter}&cursor={cursor}");
         }
     }
     let mut acked = vec![];
@@ -1652,7 +1683,7 @@ async fn transport_load() -> Result<()> {
     }
     let elapsed = start.elapsed().as_secs_f64();
     println!(
-        "input_eps={rate} peak_sampled_pending_ack={peak_pending} final_pending_ack={}",
+        "input_eps={rate} continuations={continuations} peak_sampled_pending_ack={peak_pending} final_pending_ack={}",
         total - accepted.load(Ordering::Relaxed)
     );
     visible.sort_unstable();
