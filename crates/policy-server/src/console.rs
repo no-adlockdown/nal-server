@@ -237,6 +237,7 @@ async fn me(Extension(actor): Extension<Actor>) -> Json<Actor> {
 }
 #[derive(Deserialize)]
 struct Page {
+    pending: Option<bool>,
     limit: Option<u32>,
     cursor: Option<i64>,
 }
@@ -260,6 +261,7 @@ async fn list(
     let filter = match name.as_str() {
         "policy-previews" => "expires>unixepoch() AND ring IN(SELECT value FROM json_each(?3))",
         "hosts" | "role-bindings" => "ring IN(SELECT value FROM json_each(?3))",
+        "approvals" if page.pending==Some(true)=>"state='pending' AND host IN(SELECT id FROM hosts WHERE ring IN(SELECT value FROM json_each(?3)))",
         "discovery" | "approvals" | "acl-status" | "acl-grants" => {
             "host IN(SELECT id FROM hosts WHERE ring IN(SELECT value FROM json_each(?3)))"
         }
@@ -1485,6 +1487,38 @@ mod tests {
             )?;
             Ok(())
         }
+    }
+    #[test]
+    #[ignore = "requires policy-server binary, Python Playwright and Chromium"]
+    fn browser_workflow() -> Result<()> {
+        let f = Fixture::new()?;
+        f.install_policy()?;
+        {
+            let c = f.web.app.conn()?;
+            c.execute("UPDATE hosts SET hostname='Demo-01',status=json_object('telemetry_v1',json_array(3,unixepoch()-80,unixepoch()-35,unixepoch(),unixepoch(),-unixepoch(),0))",[])?;
+            c.execute("INSERT INTO hosts(id,hostname,fingerprint,status,seen,ring) VALUES('x','OtherRing',x'01','{}',0,'other')",[])?;
+            c.execute("INSERT INTO hosts(id,hostname,fingerprint,status,seen) VALUES('a','Demo-02',x'02','{}',unixepoch()-600)",[])?;
+            let mut req = f.request.clone();
+            req.request_id = "00000000-0000-4000-8000-000000000001".into();
+            c.execute(
+                "INSERT INTO approvals(id,host,state,request,revision) VALUES(?,'h','pending',?,5)",
+                params![req.request_id, serde_json::to_string(&req)?],
+            )?;
+            c.execute("INSERT INTO approval_facts SELECT ?,rev,action,target_path,args_json,argv_digest,template_id,evidence,scope,created,exp FROM approval_facts WHERE approval_id=?",params![req.request_id,REQUEST])?;
+            let e = json!({"sequence":1,"provider":"Microsoft-Windows-AppLocker","event_id":8006,"timestamp":now(),"received_at":now(),"user_sid":USER,"path":"demo/setup.msi","authenticode_sha256":vec![7u8;32]});
+            c.execute(
+                "INSERT INTO audit_events VALUES('h',1,?,zeroblob(32))",
+                [e.to_string()],
+            )?;
+            c.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512) INSERT INTO audit_events SELECT 'x',i,?,zeroblob(32) FROM n",[e.to_string()])?;
+        }
+        let status = std::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/browser.py"))
+            .arg(f._dir.path())
+            .arg(REQUEST)
+            .status()?;
+        ensure!(status.success(), "browser checks failed");
+        Ok(())
     }
     fn approver() -> Actor {
         Actor {

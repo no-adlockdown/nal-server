@@ -23,13 +23,14 @@ function writeJSON(value, unused = null, indent) {
 }
 const $ = (id) => document.getElementById(id);
 const views = [
-  "호스트 현황",
+  "운영 현황",
   "결재함",
   "실행 규칙 · 정책 발행",
   "파일 · 디렉터리 권한",
-  "디스커버리 · 감사 로그",
+  "로그 검색 · 감사",
   "AD 사용자 · 그룹",
 ];
+let showPending = true;
 let page = 0,
   actor,
   stream,
@@ -50,7 +51,7 @@ async function action(fn) {
   try {
     await fn();
   } catch (e) {
-    report(e.message);
+    report(e.message + " · 입력과 연결을 확인한 뒤 다시 시도하세요.");
   }
 }
 function button(text, fn, parent) {
@@ -70,6 +71,7 @@ function button(text, fn, parent) {
 function field(parent, label, tag = "input", values = []) {
   const wrapper = el("label", label, parent),
     i = el(tag, null, wrapper);
+  i.setAttribute("aria-label", label);
   for (const [value, text] of values) {
     const o = el("option", text, i);
     o.value = value;
@@ -114,7 +116,24 @@ async function api(path, body, headers = {}) {
   const data = readJSON(await r.text());
   if (!r.ok) {
     if (r.status === 401) signedOut();
-    throw Error(r.status + " · " + (data.code || r.statusText));
+    const reason = {
+      RequestNotFound: "현재 관리 범위에서 해당 지원번호를 찾지 못했습니다.",
+      RequiresPolicyPublication:
+        "현재 정책에서 허용되지 않습니다. 정책 검토가 먼저 필요합니다.",
+      PreviewExpired: "검토 시간이 지났습니다. 미리보기를 새로 만드세요.",
+      AlreadyDecided: "이미 결정되었습니다. 새로 고침하세요.",
+    }[data.code];
+    throw Error(
+      reason ||
+        {
+          401: "로그인 정보 또는 세션을 확인하세요.",
+          403: "이 작업을 수행할 권한이 없습니다.",
+          412: "내용이 변경되었습니다. 새로 고침하세요.",
+          422: "입력 형식과 범위를 확인하세요.",
+          429: "요청이 많습니다. 잠시 후 다시 시도하세요.",
+        }[r.status] ||
+        "처리할 수 없습니다 · " + r.status,
+    );
   }
   return data;
 }
@@ -124,6 +143,11 @@ function mutation(rev, key = crypto.randomUUID()) {
 function signedOut() {
   stream?.close();
   actor = null;
+  policyDraft = "";
+  eventDraft = null;
+  showPending = true;
+  page = 0;
+  $("content").replaceChildren();
   csrf = "";
   sessionStorage.removeItem("nal-csrf");
   $("workspace").hidden = true;
@@ -188,7 +212,12 @@ views.forEach((label, i) =>
 async function records(parent, resource, row) {
   const list = el("div", null, parent);
   async function load(cursor) {
-    const result = await api(resource + (cursor ? "?cursor=" + cursor : ""));
+    const result = await api(
+      resource +
+        (cursor
+          ? (resource.includes("?") ? "&" : "?") + "cursor=" + cursor
+          : ""),
+    );
     for (const item of result.items) row(list, item);
     if (!result.items.length && !cursor)
       el("p", "조회된 항목이 없습니다.", list);
@@ -212,17 +241,42 @@ function detail(p, label, data) {
   return box;
 }
 async function approvals(p, aclOnly = false) {
-  await records(p, "approvals", (parent, a) => {
+  let resource = "approvals";
+  if (!aclOnly) {
+    const toggle = field(p, "표시할 요청", "select", [
+      ["pending", "검토 대기만"],
+      ["all", "전체 이력"],
+    ]);
+    toggle.value = showPending ? "pending" : "all";
+    toggle.onchange = () => {
+      showPending = toggle.value === "pending";
+      action(render);
+    };
+    if (showPending) resource += "?pending=true";
+  }
+  await records(p, resource, (parent, a) => {
     if (aclOnly && !a.request.acl_request) return;
     const r = a.request,
       e = r.evidence || {},
       box = el("details", null, parent);
     el(
       "summary",
-      (a.target_path || r.acl_request?.root_id || a.id) + " · " + a.state,
+      (a.target_path || r.acl_request?.root_id || a.id) +
+        " · " +
+        phase(a.state),
+      box,
+    );
+    const history = el("div", null, box);
+    button(
+      "지원번호로 진행 확인",
+      () => {
+        history.replaceChildren();
+        support(history, a.id);
+      },
       box,
     );
     facts(box, {
+      지원번호: a.id,
       요청자: r.user_sid,
       호스트: a.host,
       사유: r.reason,
@@ -239,11 +293,7 @@ async function approvals(p, aclOnly = false) {
     if (e.msi_has_custom_actions)
       el("p", "MSI Custom Action은 WDAC UMCI에서 별도 허용이 필요합니다.", box);
     if (a.job_id)
-      button(
-        "작업과 실효 ACK 조회",
-        async () => pretty(box, await api("jobs/" + a.job_id)),
-        box,
-      );
+      button("배포와 적용 확인", async () => jobStatus(box, a.job_id), box);
     if (
       a.state !== "pending" ||
       !a.argv_digest ||
@@ -265,6 +315,21 @@ async function approvals(p, aclOnly = false) {
             ["reject", "반려"],
           ],
     );
+    for (const option of [...kind.options]) {
+      if (
+        !{
+          grant: ["Admin", "Approver"],
+          promote: ["Admin", "Approver", "PolicyPublisher"],
+          reject: ["Admin", "Approver"],
+          acl: ["Admin", "AclAdmin"],
+        }[option.value].includes(actor.role)
+      )
+        option.remove();
+    }
+    if (!kind.options.length) {
+      kind.parentElement.remove();
+      return;
+    }
     const matcher = field(box, "승격 규칙", "select", [
       ["hash", "정확한 해시"],
       ["signer_attrs", "게시자와 파일 속성"],
@@ -294,6 +359,15 @@ async function approvals(p, aclOnly = false) {
       aclExpiry.type = "number";
       aclExpiry.value = acl.exp;
     }
+    function choices() {
+      matcher.parentElement.hidden = kind.value !== "promote";
+      flow.parentElement.hidden = kind.value !== "grant" || r.action !== 3;
+      for (const n of [aclScope, aclMask, aclExpiry].filter(Boolean))
+        n.parentElement.hidden = kind.value !== "acl";
+    }
+    choices();
+    kind.onchange = choices;
+    let edits = 0;
     const note = field(box, "결정 사유");
     const out = el("div", null, box);
     for (const i of [
@@ -305,11 +379,15 @@ async function approvals(p, aclOnly = false) {
       aclMask,
       aclExpiry,
     ].filter(Boolean))
-      i.oninput = () => out.replaceChildren();
+      i.oninput = () => {
+        edits++;
+        out.replaceChildren();
+      };
     button(
       "결정 미리보기",
       async () => {
         out.replaceChildren();
+        const revision = edits;
         const options = { action: kind.value };
         if (kind.value === "grant" && r.action === 3)
           options.flow = Number(flow.value);
@@ -323,11 +401,40 @@ async function approvals(p, aclOnly = false) {
           "approvals/" + encodeURIComponent(a.id) + "/preview",
           options,
         );
-        pretty(out, v);
+        if (revision !== edits || kind.value !== options.action) return;
+        facts(out, {
+          결정: kind.selectedOptions[0].text,
+          대상: a.target_path || a.host,
+          영향:
+            kind.value === "grant"
+              ? "이 단말에서 1회 실행"
+              : kind.value === "reject"
+                ? "신청 반려 · 권한 부여 없음"
+                : "정책 검토와 발행 후 적용",
+          "검토 기한": when(v.expires),
+        });
+        for (const warning of v.warnings) el("p", warning, out);
+        detail(out, "변경 상세", v.layer_diff);
         const headers = mutation(a.revision);
         button(
           "확인한 결정 제출",
           async () => {
+            if (!note.value.trim()) {
+              note.focus();
+              throw Error("결정 사유를 입력하세요.");
+            }
+            if (
+              !confirm(
+                [
+                  kind.selectedOptions[0].text,
+                  a.host,
+                  a.target_path || a.id,
+                  note.value,
+                  "이 결정을 제출할까요?",
+                ].join("\n"),
+              )
+            )
+              return;
             const j = await api(
               "approvals/" + encodeURIComponent(a.id) + "/decision",
               {
@@ -337,13 +444,14 @@ async function approvals(p, aclOnly = false) {
               },
               headers,
             );
+            for (const n of box.querySelectorAll("input,select,button"))
+              n.disabled = true;
+            box.querySelector("summary").textContent =
+              (a.target_path || a.id) + " · " + phase(j.state);
             out.replaceChildren();
-            pretty(out, j);
-            button(
-              "작업 상태 조회",
-              async () => pretty(out, await api("jobs/" + j.job_id)),
-              out,
-            );
+            el("strong", "결정 접수 · " + phase(j.state), out);
+            support(out, a.id);
+            button("작업 상태 조회", async () => jobStatus(out, j.job_id), out);
           },
           out,
         );
@@ -440,7 +548,16 @@ function ruleEditor(parent, editor) {
   selector.onchange = action.onchange = update;
   update();
   if (eventDraft) {
-    ci.value = hex(eventDraft.authenticode_sha256);
+    if (eventDraft.provider === "Microsoft-Windows-AppLocker")
+      app.value = hex(eventDraft.authenticode_sha256);
+    else ci.value = hex(eventDraft.authenticode_sha256);
+    el(
+      "p",
+      "선택한 이벤트 · " +
+        eventDraft.path +
+        " · 나머지 해시와 파일 종류를 확인하세요.",
+      box,
+    );
     action.value = "2";
     box.open = true;
     eventDraft = null;
@@ -534,6 +651,15 @@ async function policy(p) {
       "select",
       hosts.map((h) => [h.host, h.hostname + " · " + h.ring]),
     );
+  if (eventDraft) {
+    if (!hosts.some((h) => h.host === eventDraft.host)) {
+      const h = await api(
+        "hosts/" + encodeURIComponent(eventDraft.host) + "/policy",
+      );
+      select.add(new Option(h.host + " · " + h.ring, h.host));
+    }
+    select.value = eventDraft.host;
+  }
   const editor = el("textarea");
   editor.setAttribute("aria-label", "정책 원문");
   editor.value = policyDraft;
@@ -643,15 +769,35 @@ async function policy(p) {
           const headers = mutation(data.revision);
           button(
             "이 변경 발행",
-            async () =>
-              pretty(
+            async () => {
+              if (
+                !confirm(
+                  [
+                    "대상 링 " + row.ring,
+                    "단말 " + data.bundle.host_ids.join(", "),
+                    path.endsWith("/enforce")
+                      ? "강제 적용으로 실행이 차단될 수 있습니다."
+                      : "정책 배포를 시작합니다.",
+                    "검토한 변경을 발행할까요?",
+                  ].join("\n"),
+                )
+              )
+                return;
+              const published = await api(
+                path,
+                { preview_digest: row.preview_digest },
+                headers,
+              );
+              facts(box, {
+                발행: phase(published.state),
+                버전: published.version,
+              });
+              button(
+                "적용 상태 확인",
+                async () => jobStatus(box, published.job_id),
                 box,
-                await api(
-                  path,
-                  { preview_digest: row.preview_digest },
-                  headers,
-                ),
-              ),
+              );
+            },
             box,
           );
         }
@@ -660,6 +806,390 @@ async function policy(p) {
     );
   });
 }
+async function jobStatus(parent, id) {
+  const job = await api("jobs/" + encodeURIComponent(id));
+  parent.querySelector(":scope > .job")?.remove();
+  const box = panel(parent);
+  box.classList.add("job");
+  facts(box, {
+    "작업 번호": job.id,
+    상태: phase(job.state),
+    "정책 버전": job.version,
+  });
+  if (!job.receipts.length)
+    el("p", "적용 영수증이 없습니다. 전달 상태와 단말 연결을 확인하세요.", box);
+  for (const r of job.receipts) {
+    const failed = r.phase !== r.state || r.phase === "Failed";
+    el("p", r.host + " · " + (failed ? "오류" : phase(r.phase)), box);
+    if (failed || r.phase === "Partial")
+      el(
+        "p",
+        "배포 확대를 중지하고 해당 단말과 복구 정책을 확인하세요. 마지막 정상 버전과 서명된 복구 절차를 대조하세요.",
+        box,
+      );
+  }
+  if (job.change) detail(box, "승인된 변경 내용", job.change);
+}
+function when(t) {
+  if (!t) return "시각 미확인";
+  const d = new Date(Number(t) * 1000);
+  return Number.isFinite(d.getTime())
+    ? d.toLocaleString("ko-KR")
+    : "시각 미확인";
+}
+function phase(v) {
+  return (
+    {
+      pending: "검토 대기",
+      rejected: "반려",
+      Queued: "서명 대기",
+      Signed: "서명 완료 · 전달 대기",
+      Delivered: "전달됨 · 적용 확인 필요",
+      AwaitingPublication: "정책 반영 대기",
+      published: "발행됨",
+      approved_grant: "단기 실행 승인",
+      GrantInstalled: "실행 권한 설치됨",
+      GrantConsumed: "권한 사용 · 실행 시도",
+      GrantFailed: "실행 실패",
+      Expired: "만료됨",
+      Prepared: "적용 준비",
+      Applying: "적용 중",
+      Applied: "적용 완료",
+      Partial: "일부만 적용",
+      Failed: "적용 실패",
+      recovery: "복구 보고",
+    }[v] ||
+    v ||
+    "정보 없음"
+  );
+}
+const results = {
+  allowed: "정책 허용",
+  audit: "감사 · 강제 모드라면 차단",
+  blocked: "실제 차단 또는 거부",
+  attempt: "실행 시도 · 결과 미확인",
+  created: "프로세스 생성 확인",
+  unknown: "판정 정보 없음",
+};
+function go(index) {
+  page = index;
+  return render();
+}
+function panel(parent) {
+  const n = el("div", null, parent);
+  n.className = "panel";
+  return n;
+}
+function support(parent, initial = "") {
+  const wrap = panel(parent),
+    line = el("div", null, wrap);
+  line.className = "actions";
+  const id = field(line, "지원번호로 요청 추적");
+  id.placeholder = "사용자가 받은 요청 ID";
+  id.value = initial;
+  id.maxLength = 128;
+  const out = el("div", null, wrap);
+  const find = button(
+    "이력 조회",
+    async () => {
+      out.replaceChildren();
+      if (!id.value.trim()) {
+        id.focus();
+        throw Error("지원번호를 입력하세요.");
+      }
+      const r = await api("trace/" + encodeURIComponent(id.value.trim()));
+      el("h2", "요청 · " + phase(r.state), out);
+      facts(out, {
+        지원번호: r.id,
+        호스트: r.hostname + " · " + r.host,
+        링: r.ring,
+        대상: r.target,
+        요청자: r.requester,
+        "요청 시각": when(r.requested),
+        "요청 사유": r.reason || "정보 없음 또는 제한됨",
+        결재자: r.reviewer,
+        "결정 사유": r.note || "정보 없음 또는 제한됨",
+        "결재 시각": when(r.decided),
+      });
+      el("h2", "정책과 실행 권한", out);
+      facts(out, {
+        작업: r.job,
+        "진행 상태": phase(r.phase),
+        "정책 버전": r.version,
+        "정책 적용":
+          r.apply
+            .map((x) =>
+              x.failed
+                ? "실패 · 단말 상태 점검"
+                : x.ok
+                  ? "적용 확인"
+                  : phase(x.phase),
+            )
+            .join(" / ") || "영수증 없음",
+        "단기 권한": phase(r.grant),
+      });
+      el("h2", "단말 영수증 · 최신순", out);
+      if (r.truncated)
+        el(
+          "p",
+          "최근 작업 기록 64개에서만 표시합니다. 이전 이력은 관리자 감사 로그에서 확인하세요.",
+          out,
+        );
+      if (!r.receipts.length)
+        el(
+          "p",
+          "실행 결과 정보 없음 · 연결과 마지막 동기화를 확인하세요.",
+          out,
+        );
+      for (const x of r.receipts) {
+        const label = x.failed
+          ? "실행 실패 · 권한 소진 여부를 확인하세요"
+          : x.phase === "GrantConsumed" && x.pid
+            ? "프로세스 시작 확인 · PID " + x.pid
+            : phase(x.phase);
+        el("strong", label, out);
+        facts(out, {
+          "영수증 순번": x.seq,
+          발생: when(x.occurred),
+          수신: when(x.received),
+          "감사 번호": x.audit,
+        });
+      }
+      el(
+        "p",
+        "승인이나 권한 소진만으로 실행을 확인할 수 없습니다. 시작 기록은 종료 결과를 포함하지 않습니다.",
+        out,
+      );
+      out.tabIndex = -1;
+      out.focus();
+    },
+    line,
+  );
+  find.className = "primary";
+  id.onkeydown = (e) => {
+    if (e.key === "Enter") find.click();
+  };
+  if (initial) find.click();
+}
+async function overview(p) {
+  const s = await api("summary");
+  const strip = el("div", null, p);
+  strip.className = "metrics";
+  for (const [title, n, target] of [
+    ["검토 대기", s.pending, 1],
+    ["연결 끊김", s.offline],
+    ["전송 적체", s.backlog],
+    ["수집 오류", s.errors],
+  ]) {
+    const card = target
+      ? button("", () => go(target), strip)
+      : el("div", null, strip);
+    el("span", title, card);
+    el("strong", n, card);
+    if (target) el("small", "결재함 열기 →", card);
+  }
+  const info = panel(p);
+  el("h2", "먼저 확인할 항목", info);
+  el(
+    "p",
+    "전체 " +
+      s.hosts +
+      "대 중 수집 상태 미보고 " +
+      s.unknown +
+      "대 · 채널 미확인 " +
+      s.unconfirmed +
+      "대 · 수집 정체 " +
+      s.stale +
+      "대 · 대기 시작 시각 미상 " +
+      s.queue_unknown +
+      "대",
+    info,
+  );
+  el(
+    "p",
+    s.offline || s.errors || s.stale || s.backlog
+      ? "단말 연결, 이벤트 로그 서비스와 남은 디스크 공간부터 확인하세요. 큐나 순번을 초기화하지 마세요."
+      : "미보고 단말에서는 이벤트가 없어도 정상 수집 여부를 알 수 없습니다.",
+    info,
+  );
+  el(
+    "p",
+    "디렉터리 마지막 정상 동기화 · " +
+      when(s.directory) +
+      (s.directory && Date.now() / 1000 - s.directory < 1800
+        ? ""
+        : " · 인증 연결 점검 필요"),
+    info,
+  );
+  button("로그 검색", () => go(4), info);
+  button("정책 배포 확인", () => go(2), info);
+  support(p);
+  el("h2", "단말별 상태", p);
+  await records(p, "hosts", (list, h) => {
+    const m = h.status?.telemetry_v1;
+    const channels = [
+      "코드 무결성",
+      "AppLocker · EXE / DLL",
+      "AppLocker · MSI / Script",
+      "보안 · 프로세스 생성",
+    ];
+    const checks = {};
+    const now = Date.now() / 1000;
+    for (const [i, label] of channels.entries()) {
+      const t = m?.[3 + i];
+      checks[label] = !t
+        ? "미확인"
+        : t < 0
+          ? "수집 실패 · " + when(-t)
+          : t > now + 60
+            ? "시계 확인 필요"
+            : (now - t > 180 ? "정체" : "조회 정상") + " · " + when(t);
+    }
+    const warning = !m
+      ? "상태 미보고"
+      : m.slice(3).some((t) => !t || now - t > 180 || t > now + 60)
+        ? "채널 점검 필요"
+        : m[0] >= 3276 || (m[0] && now - m[1] > 60)
+          ? "전송 점검 필요"
+          : "최근 수집 정상";
+    const b = el("details", null, list);
+    el(
+      "summary",
+      [
+        h.hostname,
+        h.online ? "연결됨" : "연결 끊김",
+        warning,
+        "정책 v" + h.policy_version,
+      ].join(" · "),
+      b,
+    );
+    facts(b, {
+      "호스트 ID": h.host,
+      링: h.ring,
+      "최근 보고": when(h.seen),
+      "마지막 정상 동기화": when(m?.[2]),
+      "전송 대기 묶음": m?.[0],
+      "가장 오래된 대기": m?.[0] === 0 ? "없음" : when(m?.[1]),
+      ...checks,
+      "적용 모드": h.collection_modes,
+    });
+    detail(b, "단말 기능과 운영체제", h.status);
+  });
+}
+async function search(p) {
+  const form = panel(p),
+    controls = el("div", null, form);
+  controls.className = "filters";
+  const target = field(controls, "파일명 또는 호스트"),
+    outcome = field(controls, "결과", "select", [
+      ["", "전체"],
+      ...Object.entries(results),
+    ]),
+    from = field(controls, "발생 시작"),
+    until = field(controls, "발생 종료");
+  target.maxLength = 128;
+  from.type = until.type = "datetime-local";
+  const out = el("div", null, p);
+  let request = 0;
+  async function load(filters, cursor) {
+    const current = ++request;
+    const q = new URLSearchParams(filters);
+    if (cursor) q.set("cursor", cursor);
+    const data = await api("events?" + q);
+    if (current !== request) return;
+    out.replaceChildren();
+    el("h2", "실행 이벤트 · 수신 순", out);
+    if (!data.items.length)
+      el(
+        "p",
+        data.next_cursor
+          ? "이 구간에는 일치하는 항목이 없습니다. 다음 구간을 확인하세요."
+          : "이 구간에 표시할 기록이 없습니다. 단말별 수집 상태도 확인하세요.",
+        out,
+      );
+    for (const d of data.items) {
+      const e = d.event,
+        b = el("details", null, out);
+      el(
+        "summary",
+        [
+          results[d.outcome],
+          e.path || "대상 미보고",
+          d.hostname,
+          when(e.timestamp),
+        ].join(" · "),
+        b,
+      );
+      facts(b, {
+        출처: e.provider + " · " + e.event_id,
+        단말: d.host,
+        "사용자 식별값": e.user_sid,
+        발생: when(e.timestamp),
+        "서버 수신": when(e.received_at),
+        "단말 순번": e.sequence,
+        "인증 해시": hex(e.authenticode_sha256) || "없음",
+      });
+      el(
+        "p",
+        d.outcome === "audit"
+          ? "감사 이벤트입니다. 실제 차단으로 집계하지 마세요."
+          : d.outcome === "blocked"
+            ? "대상과 정책 적용 상태를 확인한 뒤 필요한 범위만 심사하세요."
+            : "요청과의 관계는 지원번호로 확인하세요.",
+        b,
+      );
+      if (
+        e.authenticode_sha256?.length === 32 &&
+        ["Admin", "PolicyPublisher"].includes(actor.role)
+      )
+        button(
+          "이벤트로 규칙 초안 작성",
+          () => {
+            if (
+              policyDraft &&
+              !confirm(
+                "현재 초안을 지우고 " + d.hostname + "의 정책을 불러올까요?",
+              )
+            )
+              return;
+            policyDraft = "";
+            eventDraft = { ...e, host: d.host };
+            return go(2);
+          },
+          b,
+        );
+    }
+    if (data.next_cursor)
+      button(
+        "다음 구간",
+        async () => {
+          await load(filters, data.next_cursor);
+          out.tabIndex = -1;
+          out.focus();
+        },
+        out,
+      );
+  }
+  const run = button(
+    "검색",
+    () => {
+      const q = { target: target.value.trim(), outcome: outcome.value };
+      if (from.value)
+        q.from = Math.floor(new Date(from.value).getTime() / 1000);
+      if (until.value)
+        q.until = Math.floor(new Date(until.value).getTime() / 1000) + 59;
+      return load(q);
+    },
+    form,
+  );
+  run.className = "primary";
+  target.onkeydown = (e) => {
+    if (e.key === "Enter") run.click();
+  };
+  button("단말 수집 상태 확인", () => go(0), form);
+  await load({});
+}
+
 async function render() {
   const current = ++epoch;
   report("");
@@ -670,32 +1200,13 @@ async function render() {
     .forEach((b, i) => b.setAttribute("aria-current", String(i === page)));
   const dest = el("div");
   $("content").replaceChildren(dest);
-  if (page === 0)
-    await records(dest, "hosts", (p, h) => {
-      const os = h.status?.capabilities || h.status;
-      detail(
-        p,
-        h.hostname +
-          " · " +
-          (h.online ? "온라인" : "오프라인") +
-          " · 정책 v" +
-          h.policy_version,
-        {
-          OS:
-            os?.build >= 22000
-              ? "Windows 11"
-              : os?.build
-                ? "Windows 10"
-                : "미보고",
-          "실효 모드 (ACK)": h.collection_modes,
-          "기능 비트": h.capabilities_v2,
-          "호스트 ID": h.host,
-          "최근 보고": new Date(h.seen * 1000).toLocaleString(),
-          상태: h.status,
-        },
-      );
-    });
-  if (page === 1) await approvals(dest);
+  $("title").tabIndex = -1;
+  $("title").focus();
+  if (page === 0) await overview(dest);
+  if (page === 1) {
+    support(dest);
+    await approvals(dest);
+  }
   if (page === 2) await policy(dest);
   if (page === 3) {
     el("h2", "폴더 권한 신청", dest);
@@ -706,7 +1217,16 @@ async function render() {
       if (a.state === "Published")
         button(
           "회수 요청",
-          async () =>
+          async () => {
+            if (
+              !confirm(
+                "폴더 권한 회수를 요청할까요? 단말 " +
+                  a.host +
+                  " · 규칙 " +
+                  a.id,
+              )
+            )
+              return;
             pretty(
               box,
               await api(
@@ -714,7 +1234,8 @@ async function render() {
                 { rule_id: a.id },
                 mutation(a.revision),
               ),
-            ),
+            );
+          },
           box,
         );
     });
@@ -724,23 +1245,12 @@ async function render() {
     );
   }
   if (page === 4) {
+    support(dest);
+    await search(dest);
     el("h2", "발견한 파일", dest);
     await records(dest, "discovery", (p, d) =>
       detail(p, d.host + " · " + d.hash, d),
     );
-    el("h2", "실행 이벤트", dest);
-    await records(dest, "events", (p, d) => {
-      const box = detail(p, d.event.path + " · " + d.event.event_id, d);
-      button(
-        "이벤트로 규칙 초안 작성",
-        () => {
-          eventDraft = d.event;
-          page = 2;
-          return render();
-        },
-        box,
-      );
-    });
     el("h2", "관리자 감사 체인", dest);
     button(
       "체인 검증",
