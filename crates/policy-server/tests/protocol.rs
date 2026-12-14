@@ -1568,15 +1568,27 @@ async fn transport_load() -> Result<()> {
         .unwrap_or_else(|_| "120".into())
         .parse()?;
     ensure!((10..=3600).contains(&seconds) && seconds % 10 == 0);
-    let total = seconds * 100;
+    let rate: u64 = std::env::var("NAL_TEST_EPS")
+        .unwrap_or_else(|_| "100".into())
+        .parse()?;
+    ensure!(matches!(rate, 100 | 110));
+    let total = seconds * rate;
+    let offset = move |index: u64| Duration::from_nanos(index * 1_000_000_000 / rate);
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+    let accepted = Arc::new(AtomicU64::new(0));
     let start = Instant::now() + Duration::from_millis(100);
     let mut tasks = tokio::task::JoinSet::new();
     for (i, mut client) in clients.into_iter().enumerate() {
+        let accepted = accepted.clone();
         tasks.spawn(async move {
             let mut previous = vec![0; 32];
             let mut delays = vec![];
-            for seq in 1..=seconds / 10 {
-                let due = start + Duration::from_millis(((seq - 1) * 1000 + i as u64) * 10);
+            for index in (i as u64..total).step_by(1000) {
+                let seq = index / 1000 + 1;
+                let due = start + offset(index);
                 tokio::time::sleep_until(due.into()).await;
                 let mut batch = EventBatch {
                     first_seq: seq,
@@ -1604,6 +1616,7 @@ async fn transport_load() -> Result<()> {
                     "wrong acknowledgement"
                 );
                 delays.push(due.elapsed().as_micros());
+                accepted.fetch_add(1, Ordering::Relaxed);
             }
             Ok::<_, anyhow::Error>(delays)
         });
@@ -1611,24 +1624,37 @@ async fn transport_load() -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     let mut visible = vec![];
     let mut polls = 0;
+    let mut peak_pending = 0;
     while seen.len() < total as usize && start.elapsed() < Duration::from_secs(seconds + 10) {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let page = query("events?limit=100&target=setup&outcome=audit", false)?;
         polls += 1;
+        let scheduled =
+            ((start.elapsed().as_nanos() * u128::from(rate) / 1_000_000_000) as u64 + 1).min(total);
+        peak_pending = peak_pending.max(scheduled.saturating_sub(accepted.load(Ordering::Relaxed)));
         for item in page["items"].as_array().unwrap() {
             let host = ids[item["host"].as_str().unwrap()];
             let seq = item["event"]["sequence"].as_u64().unwrap();
             if seen.insert((host, seq)) {
-                let due = start + Duration::from_millis(((seq - 1) * 1000 + host) * 10);
+                let index = (seq - 1) * 1000 + host;
+                ensure!(
+                    index < total && item["event"]["received_at"].is_i64(),
+                    "unexpected event"
+                );
+                let due = start + offset(index);
                 visible.push(due.elapsed().as_micros());
             }
         }
     }
-    let elapsed = start.elapsed().as_secs_f64();
     let mut acked = vec![];
     while let Some(result) = tasks.join_next().await {
         acked.extend(result??);
     }
+    let elapsed = start.elapsed().as_secs_f64();
+    println!(
+        "input_eps={rate} peak_sampled_pending_ack={peak_pending} final_pending_ack={}",
+        total - accepted.load(Ordering::Relaxed)
+    );
     visible.sort_unstable();
     acked.sort_unstable();
     let stored = rusqlite::Connection::open(dir.join("db"))?.query_row(
@@ -1648,5 +1674,8 @@ async fn transport_load() -> Result<()> {
         visible.last().unwrap()
     );
     assert!(visible[p95] <= 60_000_000);
+    if rate == 110 {
+        assert!(total as f64 / elapsed >= 100.0);
+    }
     Ok(())
 }
