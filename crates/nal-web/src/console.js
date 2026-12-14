@@ -901,6 +901,7 @@ const results = {
   blocked: "실제 차단 또는 거부",
   attempt: "실행 시도 · 결과 미확인",
   created: "프로세스 생성 확인",
+  gap: "채널 기록 누락 가능성",
   unknown: "판정 정보 없음",
 };
 function go(index) {
@@ -1185,6 +1186,13 @@ async function search(p) {
     if (current !== request) return;
     out.replaceChildren();
     el("h2", "실행 이벤트 · 수신 순", out);
+    if (data.received_since)
+      el(
+        "p",
+        when(data.received_since) +
+          " 이후 서버가 받은 기록만 표시합니다. 수신 시각 미상은 제외합니다.",
+        out,
+      );
     if (!data.items.length)
       el(
         "p",
@@ -1217,11 +1225,13 @@ async function search(p) {
       });
       el(
         "p",
-        d.outcome === "audit"
-          ? "감사 이벤트입니다. 실제 차단으로 집계하지 마세요."
-          : d.outcome === "blocked"
-            ? "대상과 정책 적용 상태를 확인한 뒤 필요한 범위만 심사하세요."
-            : "요청과의 관계는 지원번호로 확인하세요.",
+        d.outcome === "gap"
+          ? "이전 기록이 사라졌거나 바뀌었습니다. 로그 초기화와 보존 용량을 확인하고 사본과 대조하세요. 누락 건수는 미확인입니다."
+          : d.outcome === "audit"
+            ? "감사 이벤트입니다. 실제 차단으로 집계하지 마세요."
+            : d.outcome === "blocked"
+              ? "대상과 정책 적용 상태를 확인한 뒤 필요한 범위만 심사하세요."
+              : "요청과의 관계는 지원번호로 확인하세요.",
         b,
       );
       if (

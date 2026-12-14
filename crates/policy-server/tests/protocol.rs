@@ -446,6 +446,37 @@ async fn enroll_publish_chain_restart() -> Result<()> {
             .len(),
         2
     );
+    // A newly polled channel can return 65 events before an anchor exists.
+    let mut initial = EventBatch {
+        first_seq: 3,
+        prev_hash: ack.ack_hash,
+        events: (3..=67)
+            .map(|sequence| Event {
+                sequence,
+                provider: "Microsoft-Windows-AppLocker".into(),
+                event_id: 8006,
+                timestamp: now(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    initial.batch_hash = common_crypto::batch_digest(&initial).to_vec();
+    for _ in 0..2 {
+        let result = restarted
+            .report_events(tokio_stream::iter([initial.clone()]))
+            .await?
+            .into_inner();
+        assert_eq!(result.last_seq, 67);
+        assert_eq!(result.ack_hash, initial.batch_hash);
+    }
+    assert_eq!(
+        rest(dir, &url, "GET", "events", None)?
+            .as_array()
+            .unwrap()
+            .len(),
+        67
+    );
     assert_eq!(rest(dir, &url, "GET", "hosts", None)?[0]["version"], 2);
     assert_eq!(
         rest(dir, &url, "POST", "policies", Some(&policy))?["version"],

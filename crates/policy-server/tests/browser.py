@@ -55,6 +55,10 @@ def workflow(page):
     expect(page.get_by_text("실행은 아직 예정되지 않았습니다.", exact=False)).to_be_visible()
     button("로그 검색 · 감사").click()
     expect(button("다음 구간")).to_be_visible()
+    button("다음 구간").click()
+    page.locator("summary").filter(has_text="채널 기록 누락 가능성").click()
+    expect(page.get_by_text("누락 건수는 미확인", exact=False)).to_be_visible()
+    screenshot(page,"gap")
     page.get_by_label("파일명 또는 호스트").fill("setup")
     page.get_by_label("결과", exact=True).select_option("audit")
     with page.expect_response(lambda r: "/events?target=setup" in r.url):

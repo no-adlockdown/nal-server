@@ -46,6 +46,11 @@ async fn serve() -> Result<()> {
         Path::new(&env::var("NAL_DB").unwrap_or_else(|_| "/var/lib/nal/server.sqlite".into())),
         &dir,
     )?;
+    let app = match env::var("NAL_EVENT_VIEW_DAYS") {
+        Ok(days) => app.with_event_view_days(days.parse()?)?,
+        Err(env::VarError::NotPresent) => app,
+        Err(e) => return Err(e.into()),
+    };
     app.start_workers();
     let grpc: SocketAddr = env::var("NAL_GRPC_ADDR")
         .unwrap_or_else(|_| "0.0.0.0:8443".into())
