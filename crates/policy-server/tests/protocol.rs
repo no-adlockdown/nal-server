@@ -169,7 +169,7 @@ async fn enroll_publish_chain_restart() -> Result<()> {
         &grpc,
         &ca,
         Some(Identity::from_pem(
-            creds.certificate,
+            creds.certificate.clone(),
             key.private_key_to_pem_pkcs8()?,
         )),
     )
@@ -391,21 +391,21 @@ async fn enroll_publish_chain_restart() -> Result<()> {
         .report_events(tokio_stream::iter([next.clone()]))
         .await
         .is_err());
-    next.prev_hash = batch.batch_hash;
+    next.prev_hash = batch.batch_hash.clone();
     next.batch_hash = common_crypto::batch_digest(&next).to_vec();
     let ack = agent
         .report_events(tokio_stream::iter([next]))
         .await?
         .into_inner();
     let nonce = vec![1, 2, 3];
-    let hb = agent
-        .heartbeat(HeartbeatRequest {
-            current_version: 2,
-            nonce: nonce.clone(),
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
+    let mut beat = tonic::Request::new(HeartbeatRequest {
+        current_version: 2,
+        nonce: nonce.clone(),
+        ..Default::default()
+    });
+    beat.metadata_mut()
+        .insert("nal-health-v1", "7,12,10,1,-2,3,4".parse()?);
+    let hb = agent.heartbeat(beat).await?.into_inner();
     assert_eq!(hb.ack_hash, ack.ack_hash);
     let fresh_trust = common_crypto::Trust {
         trusted_unix_seconds: now(),
@@ -417,9 +417,28 @@ async fn enroll_publish_chain_restart() -> Result<()> {
         &creds.host_id,
         &nonce,
     )?;
+    assert_eq!(
+        rest(dir, &url, "GET", "hosts", None)?[0]["status"]["telemetry_v1"][4],
+        -2
+    );
     drop(server);
     let _second = start(dir, &grpc, &admin)?;
     ready(dir, &url).await?;
+    let mut restarted = connect(
+        &grpc,
+        &ca,
+        Some(Identity::from_pem(
+            creds.certificate.clone(),
+            key.private_key_to_pem_pkcs8()?,
+        )),
+    )
+    .await?;
+    let replay = restarted
+        .report_events(tokio_stream::iter([batch.clone()]))
+        .await?
+        .into_inner();
+    assert_eq!(replay.last_seq, 1);
+    assert_eq!(replay.ack_hash, batch.batch_hash);
     assert_eq!(
         rest(dir, &url, "GET", "events", None)?
             .as_array()
