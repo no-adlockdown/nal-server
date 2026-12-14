@@ -63,6 +63,7 @@ impl App {
         if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 2 {
             tx.execute_batch(include_str!("../migrations/003_security.sql"))?;
         }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS jobs_approval_lookup ON jobs(approval_id)")?;
         tx.commit()?;
         let mut readers = Vec::new();
         if path != Path::new(":memory:") {

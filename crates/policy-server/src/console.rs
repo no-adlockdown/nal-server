@@ -1,3 +1,4 @@
+mod operations;
 use super::*;
 use axum::{
     extract::{Path as Route, Query, Request, State},
@@ -250,7 +251,7 @@ async fn list(
         "approvals"=>("approvals","json_object('id',id,'host',host,'state',state,'revision',revision,'request',json(request),'args',json_extract(request,'$.args'),'target_path',json_extract(request,'$.evidence.final_path'),'argv_digest',(SELECT lower(hex(argv_digest)) FROM approval_facts WHERE approval_id=id),'job_id',(SELECT jobs.id FROM jobs WHERE approval_id=approvals.id LIMIT 1),'template_id',json_extract(request,'$.template_id'),'msi_has_custom_actions',json_extract(request,'$.evidence.msi_has_custom_actions'))"),
         "policy-previews"=>("policy_preview","json_object('preview_digest',digest,'actor',actor,'ring',ring,'expires',expires)"),
         "role-bindings"=>("role_binding","json_object('group_sid',group_sid,'role',role,'ring',ring)"),
-        "principals"=>("ad_principals","data"),"events"=>("audit_events NOT INDEXED","json_object('host',host,'event',json(data))"),"discovery"=>("discovery","json_object('host',host,'hash',hex(full_hash),'kind',kind,'last_seen',last_seen)"),
+        "principals"=>("ad_principals","data"),"discovery"=>("discovery","json_object('host',host,'hash',hex(full_hash),'kind',kind,'last_seen',last_seen)"),
         "acl-status"=>("acl_status","json_object('host',host,'rule_id',rule_id,'revision',revision,'counts',json(counts),'observation',json(observation))"),
         "acl-grants"=>("acl_grants","json_object('id',id,'host',host,'state',state,'raw',hex(rule))"),
         "admin-audit"=>("admin_audit_log","json_object('seq',seq,'event',json(CAST(event AS TEXT)),'prev_hash',hex(prev_hash),'hash',hex(hash))"),
@@ -259,7 +260,7 @@ async fn list(
     let filter = match name.as_str() {
         "policy-previews" => "expires>unixepoch() AND ring IN(SELECT value FROM json_each(?3))",
         "hosts" | "role-bindings" => "ring IN(SELECT value FROM json_each(?3))",
-        "events" | "discovery" | "approvals" | "acl-status" | "acl-grants" => {
+        "discovery" | "approvals" | "acl-status" | "acl-grants" => {
             "host IN(SELECT id FROM hosts WHERE ring IN(SELECT value FROM json_each(?3)))"
         }
         "admin-audit" => {
@@ -288,6 +289,21 @@ async fn list(
         last = row.get::<_, i64>(0).map_err(db)?;
         let mut item =
             serde_json::from_str::<Value>(&row.get::<_, String>(1).map_err(db)?).map_err(db)?;
+        if name == "approvals" {
+            if let Some(request) = item["request"].as_object_mut() {
+                request.remove("client_nonce");
+                request.remove("session_correlation");
+            }
+        }
+        if name == "admin-audit" {
+            if let Some(event) = item["event"].as_object_mut() {
+                event.remove("error");
+                if let Some(receipt) = event.get_mut("receipt").and_then(Value::as_object_mut) {
+                    receipt.remove("error");
+                    receipt.remove("grant_envelope_sha256");
+                }
+            }
+        }
         if name == "acl-grants" {
             let bytes = hex::decode(item["raw"].as_str().unwrap_or_default()).map_err(db)?;
             let rule = m2::AclRule::decode(bytes.as_slice()).map_err(db)?;
@@ -322,6 +338,9 @@ pub fn router(app: App, token: &str) -> Router {
         }),
     };
     let protected = Router::new()
+        .route("/events", get(operations::events))
+        .route("/summary", get(operations::summary))
+        .route("/trace/:id", get(operations::trace))
         .route("/policies/previews/:digest", get(publication::read_preview))
         .route("/hosts/:id/policy", get(publication::current_policy))
         .route("/artifacts/:digest", get(artifact))
@@ -906,7 +925,7 @@ async fn decide(
     let result = json!({"id":id,"state":state,"revision":rev,"job_id":job});
     audit(
         &tx,
-        json!({"ring":ring,"actor":actor.sid,"request_id":id,"host":f.host,"decision":d.decision,"preview_digest":d.preview_digest,"argv_digest":hex::encode(f.request.argv_digest),"job":job,"revision":rev,"at":now()}),
+        json!({"ring":ring,"actor":actor.sid,"request_id":id,"host":f.host,"decision":d.decision,"reviewed_policy":f.policy.as_ref().map(|p|p.0.version),"preview_digest":d.preview_digest,"argv_digest":hex::encode(f.request.argv_digest),"job":job,"revision":rev,"at":now()}),
     )?;
     tx.execute(
         "INSERT INTO operation VALUES(?,?,?,?)",
@@ -922,11 +941,19 @@ async fn job(
     Route(id): Route<String>,
 ) -> Api {
     let c = w.app.read().map_err(db)?;
-    let visible:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM jobs j WHERE j.id=?1 AND (EXISTS(SELECT 1 FROM approvals a JOIN hosts h ON a.host=h.id WHERE a.id=j.approval_id AND h.ring IN(SELECT value FROM json_each(?2))) OR EXISTS(SELECT 1 FROM bundle_targets t JOIN hosts h ON h.id=t.host WHERE t.version=j.version AND h.ring IN(SELECT value FROM json_each(?2))) OR EXISTS(SELECT 1 FROM admin_audit_log WHERE json_extract(CAST(event AS TEXT),'$.job')=j.id AND json_extract(CAST(event AS TEXT),'$.ring') IN(SELECT value FROM json_each(?2)))))",params![id,serde_json::to_string(&actor.rings).map_err(db)?],|r|r.get(0)).map_err(db)?;
+    let visible:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM jobs j WHERE j.id=?1 AND
+     CASE WHEN j.approval_id IS NOT NULL THEN EXISTS(SELECT 1 FROM approvals a JOIN hosts h ON a.host=h.id
+      WHERE a.id=j.approval_id AND h.ring IN(SELECT value FROM json_each(?2)))
+     WHEN j.version IS NOT NULL THEN EXISTS(SELECT 1 FROM bundle_targets t JOIN hosts h ON h.id=t.host
+      WHERE t.version=j.version AND h.ring IN(SELECT value FROM json_each(?2)))
+     ELSE EXISTS(SELECT 1 FROM admin_audit_log WHERE
+      CASE WHEN json_valid(CAST(event AS TEXT)) THEN json_extract(CAST(event AS TEXT),'$.job') END=j.id
+      AND json_extract(CAST(event AS TEXT),'$.ring') IN(SELECT value FROM json_each(?2))) END)",
+      params![id,serde_json::to_string(&actor.rings).map_err(db)?],|r|r.get(0)).map_err(db)?;
     if !visible {
         return Err(fail(StatusCode::NOT_FOUND, "JobNotFound"));
     }
-    let value=c.query_row("SELECT json_object('id',id,'kind',kind,'state',state,'error',error,'approval_id',approval_id,'version',version,'receipts',(SELECT json_group_array(json_object('host',r.host,'phase',r.layer,'state',r.state)) FROM apply_receipt r JOIN bundle_targets t USING(host,version) WHERE r.version=jobs.version)) FROM jobs WHERE id=?",[&id],|r|r.get::<_,String>(0)).optional().map_err(db)?.ok_or_else(||fail(StatusCode::NOT_FOUND,"JobNotFound"))?;
+    let value=c.query_row("SELECT json_object('id',id,'kind',kind,'state',state,'error',error,'approval_id',approval_id,'version',version,'receipts',(SELECT json_group_array(json_object('host',r.host,'phase',r.layer,'state',r.state)) FROM apply_receipt r JOIN bundle_targets t USING(host,version) WHERE r.version=jobs.version AND r.host IN(SELECT id FROM hosts WHERE ring IN(SELECT value FROM json_each(?1))))) FROM jobs WHERE id=?2",params![serde_json::to_string(&actor.rings).map_err(db)?, id],|r|r.get::<_,String>(0)).optional().map_err(db)?.ok_or_else(||fail(StatusCode::NOT_FOUND,"JobNotFound"))?;
     let mut result: Value = serde_json::from_str(&value).map_err(db)?;
     if result["state"] == "AwaitingPublication" {
         let input: Vec<u8> = c
@@ -1513,6 +1540,91 @@ mod tests {
             }),
         )
         .await
+    }
+    #[tokio::test]
+    async fn trace_requires_exact_request_and_current_ring() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let read = |actor: Actor| {
+            operations::trace(
+                State(fixture.web.clone()),
+                Extension(actor),
+                Route(REQUEST.into()),
+            )
+        };
+        let mut actor = approver();
+        actor.rings.clear();
+        assert_eq!(read(actor).await.unwrap_err().0, StatusCode::NOT_FOUND);
+        let value = read(approver()).await.unwrap();
+        let data: Value =
+            serde_json::from_slice(&axum::body::to_bytes(value.into_body(), 65536).await?)?;
+        assert_eq!(data["reason"], "inventory");
+        assert_eq!(data["receipts"], json!([]));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn filters_and_masks_event_pages_and_scopes_receipts() -> Result<()> {
+        let f = Fixture::new()?;
+        f.install_policy()?;
+        {
+            let c = f.web.app.conn()?;
+            c.execute("INSERT INTO hosts(id,hostname,fingerprint,status,seen,ring) VALUES('x','hidden',x'01','{}',0,'other')",[])?;
+            for (host, seq) in [("h", 1), ("x", 1), ("h", 2)] {
+                let e = json!({"sequence":seq,"provider":"Microsoft-Windows-AppLocker","event_id":8006,"timestamp":50,"user_sid":"private","path":"private/demo.msi"});
+                c.execute(
+                    "INSERT INTO audit_events VALUES(?,?,?,zeroblob(32))",
+                    params![host, seq, e.to_string()],
+                )?;
+            }
+            c.execute("INSERT INTO jobs(id,kind,input,state,approval_id,version) VALUES('j','grant',x'00','GrantConsumed',?,4)",[REQUEST])?;
+            c.execute("INSERT INTO bundle_targets VALUES('x',1,4)", [])?;
+            for host in ["x"] {
+                c.execute(
+                    "INSERT INTO apply_receipt VALUES(?,4,'Applied',x'00','Applied')",
+                    [host],
+                )?;
+            }
+            for id in ["different", REQUEST] {
+                audit(&c,json!({"job":"j","host":"h","ring":"default","state":"GrantConsumed","receipt":{"grant_id":"j","request_id":id,"pid":42}})).unwrap();
+            }
+        }
+        async fn value(r: Api) -> Result<Value> {
+            Ok(serde_json::from_slice(
+                &axum::body::to_bytes(r.unwrap().into_body(), 65536).await?,
+            )?)
+        }
+        for (cursor, seq) in [(4, 2), (3, 1)] {
+            let q = serde_json::from_value(
+                json!({"cursor":cursor,"limit":1,"target":"demo","outcome":"audit","from":49,"until":50}),
+            )?;
+            let page = value(
+                operations::events(State(f.web.clone()), Extension(approver()), Query(q)).await,
+            )
+            .await?;
+            assert_eq!(page["items"][0]["event"]["sequence"], seq);
+            assert_eq!(page["items"][0]["host"], "h");
+            assert!(!page.to_string().contains("private"));
+        }
+        let data = value(
+            operations::trace(
+                State(f.web.clone()),
+                Extension(approver()),
+                Route(REQUEST.into()),
+            )
+            .await,
+        )
+        .await?;
+        assert_eq!(data["receipts"].as_array().unwrap().len(), 1);
+        assert_eq!(data["receipts"][0]["pid"], 42);
+        assert_eq!(data["apply"].as_array().unwrap().len(), 1);
+        let dashboard =
+            value(operations::summary(State(f.web.clone()), Extension(approver())).await).await?;
+        assert_eq!(dashboard["hosts"], 1);
+        assert_eq!(dashboard["unknown"], 1);
+        let result =
+            value(job(State(f.web), Extension(approver()), Route("j".into())).await).await?;
+        assert_eq!(result["id"], "j");
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
+        Ok(())
     }
     #[test]
     fn t19_preview_binds_msi_warning_path_object_args_and_flow() -> Result<()> {
