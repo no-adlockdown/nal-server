@@ -310,6 +310,34 @@ impl AgentGateway for App {
                 if !bundle.acl.contains(&rule) {
                     let removed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE kind='revoke' AND input=? AND version=?)",params![input,version],|r|r.get(0)).map_err(internal)?;
                     if !removed {
+                        // An agent rotates saved ACL observations and labels them
+                        // with its current version, including older withdrawals.
+                        // Ignore an exact known replay. It must never become evidence
+                        // for the current policy or advance a revocation job.
+                        let replay = receipt.version == r.current_version
+                            && bundle.version == version
+                            && rule.host == host
+                            && matches!(prior.as_str(), "Revoking" | "Revoked" | "Partial")
+                            && v["revoking"] == true
+                            && receipt.error.is_empty()
+                            && receipt.raw_sha256.is_empty()
+                            && c.query_row(
+                                "SELECT EXISTS(
+                                   SELECT 1 FROM acl_status s
+                                   JOIN bundle_targets t ON t.host=s.host
+                                   JOIN publish_job p ON p.version=t.version
+                                   JOIN jobs j ON j.version=p.version
+                                   WHERE s.host=? AND s.rule_id=? AND s.revision=?
+                                     AND CAST(s.observation AS BLOB)=?
+                                     AND j.kind='revoke' AND j.input=? AND j.version<?
+                                     AND p.state='Signed' AND p.envelope IS NOT NULL)",
+                                params![host, id, revision, receipt.observed, input, version],
+                                |row| row.get::<_, bool>(0),
+                            )
+                            .map_err(internal)?;
+                        if replay {
+                            continue;
+                        }
                         return Err(Status::failed_precondition("rule not assigned to bundle"));
                     }
                 }
