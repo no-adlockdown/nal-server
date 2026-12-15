@@ -1058,6 +1058,110 @@ async fn enroll_publish_chain_restart() -> Result<()> {
             .register_revocations(&common_crypto::sign_revocation_set(&root, &bad)?.encode_to_vec())
             .is_err());
     }
+    // The agent keeps reporting withdrawn rules with the latest policy version.
+    // Only a previously stored observation can be ignored on the later heartbeat.
+    let mut current_digest = Vec::new();
+    for version in [8, 10] {
+        let removed = m2::BundleV2 {
+            version,
+            acl: vec![],
+            ..bundle.clone()
+        };
+        let raw = common_crypto::sign_bundle_v2(&keys.v2.0, &keys.v2.1, &removed).encode_to_vec();
+        current_digest = openssl::sha::sha256(&raw).to_vec();
+        c.execute(
+            "INSERT INTO publish_job VALUES(?,NULL,?,?,'Signed',?)",
+            params![
+                version,
+                openssl::sha::sha256(&removed.encode_to_vec()),
+                removed.encode_to_vec(),
+                raw
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO bundle_targets VALUES(?,1,?)",
+            params![creds.host_id, version],
+        )?;
+    }
+    c.execute(
+        "UPDATE acl_grants SET state='Revoking' WHERE id=?",
+        [&rule.rule_id],
+    )?;
+    c.execute(
+        "INSERT INTO jobs(id,kind,input,state,version) VALUES('withdraw','revoke',?,'Queued',8)",
+        [rule.encode_to_vec()],
+    )?;
+    let withdrawn = internal::v2::Receipt {
+        observed: serde_json::to_vec(
+            &json!({"rule_id": rule.rule_id, "revision": 1, "counts": counts, "revoking": true}),
+        )?,
+        raw_sha256: vec![],
+        ..receipt("acl-status", 8)
+    };
+    let later = internal::v2::Receipt {
+        version: 10,
+        ..withdrawn.clone()
+    };
+    let beat = |r: internal::v2::Receipt| HeartbeatRequest {
+        current_version: 10,
+        ..heartbeat(vec![r], vec![])
+    };
+    // A matching past job alone is insufficient.
+    assert_eq!(
+        agent
+            .heartbeat(beat(later.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    agent
+        .heartbeat(HeartbeatRequest {
+            current_version: 8,
+            ..heartbeat(vec![withdrawn], vec![])
+        })
+        .await?;
+    let applied_now = internal::v2::Receipt {
+        raw_sha256: current_digest,
+        ..receipt("Applied", 10)
+    };
+    agent
+        .heartbeat(HeartbeatRequest {
+            current_version: 10,
+            ..heartbeat(vec![later.clone(), applied_now], vec![])
+        })
+        .await?;
+    assert_eq!(
+        c.query_row("SELECT state FROM jobs WHERE id='withdraw'", [], |r| r
+            .get::<_, String>(
+            0
+        ))?,
+        "AwaitingVerification"
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM apply_receipt WHERE host=? AND version=10 AND layer='acl-status'",
+            [&creds.host_id],
+            |r| r.get::<_, usize>(0)
+        )?,
+        0
+    );
+    let mut changed: Value = serde_json::from_slice(&later.observed)?;
+    changed["complete"] = json!(true);
+    let mut altered = later.clone();
+    altered.observed = serde_json::to_vec(&changed)?;
+    assert_eq!(
+        agent.heartbeat(beat(altered)).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    c.execute(
+        "DELETE FROM bundle_targets WHERE host=? AND version=8",
+        [&creds.host_id],
+    )?;
+    assert_eq!(
+        agent.heartbeat(beat(later)).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
     let time_key = KeyCert::decode(&keys.time.1.certificate[..])?.key_id;
     let revoked = m2::RevocationSet {
         epoch: 3,
