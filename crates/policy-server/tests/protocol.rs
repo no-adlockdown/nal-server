@@ -1131,13 +1131,11 @@ async fn enroll_publish_chain_restart() -> Result<()> {
             ..heartbeat(vec![later.clone(), applied_now], vec![])
         })
         .await?;
-    assert_eq!(
-        c.query_row("SELECT state FROM jobs WHERE id='withdraw'", [], |r| r
-            .get::<_, String>(
-            0
-        ))?,
-        "AwaitingVerification"
-    );
+    let job_state: String =
+        c.query_row("SELECT state FROM jobs WHERE id='withdraw'", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(job_state, "AwaitingVerification");
     assert_eq!(
         c.query_row(
             "SELECT count(*) FROM apply_receipt WHERE host=? AND version=10 AND layer='acl-status'",
@@ -1145,6 +1143,12 @@ async fn enroll_publish_chain_restart() -> Result<()> {
             |r| r.get::<_, usize>(0)
         )?,
         0
+    );
+    let mut with_error = later.clone();
+    with_error.error = "fresh observation failed".into();
+    assert_eq!(
+        agent.heartbeat(beat(with_error)).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
     );
     let mut changed: Value = serde_json::from_slice(&later.observed)?;
     changed["complete"] = json!(true);
