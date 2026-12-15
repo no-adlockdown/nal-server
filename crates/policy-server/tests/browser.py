@@ -87,11 +87,44 @@ def workflow(page):
     screenshot(page, "dashboard")
     if os.environ.get("NAL_TEST_TIMING") == "1":
         time_dashboard(page)
-    for width in [320, 390, 720, 960, 1180, 1280]:
+    for width in [320, 390, 720, 761, 940, 960, 1011, 1180, 1280]:
         page.set_viewport_size({"width": width, "height": 900})
         check_view()
         if width == 390:
             screenshot(page, "narrow")
+    # The same host can have a failed channel and a queue backlog.
+    selector = page.get_by_label("단말 필터")
+    for value, expected in [("failed", "Demo-01"), ("backlog", "Demo-01"),
+                            ("offline", "Demo-02"), ("unreported", "Demo-02")]:
+        selector.select_option(value)
+        expect(page.locator(".devices summary:visible")).to_have_count(1)
+        expect(page.locator(".devices summary:visible")).to_contain_text(expected)
+        expect(page.locator(".device-filter [role=status]")).to_have_text("불러온 2대 중 1대 표시")
+    selector.select_option("all")
+    expect(page.locator(".devices summary:visible")).to_have_count(2)
+    expect(page.locator(".devices summary").filter(has_text="Demo-01")).to_contain_text("3묶음 · 적체")
+    expect(page.locator(".devices summary").filter(has_text="Demo-01")).to_contain_text("수집 실패")
+    expect(page.locator(".devices details dl")).to_have_count(0)
+    # Exercise the UI at a page boundary without adding hosts to the directory.
+    # An unknown queue start alone does not imply a backlog.
+    now = int(time.time())
+    sample = dict(hostname="Clock-01", seen=now, online=True, policy_version=4,
+                  status={"telemetry_v1": [3, 0, now, now, now, now, now]})
+    next_host = dict(sample, hostname="Clock-02",
+                     status={"telemetry_v1": [3276, 0, now, now, now, now, now]})
+    page.route("**/api/v2/hosts", lambda route: route.fulfill(
+        json={"items": [sample], "next_cursor": "tail"}), times=1)
+    page.route("**/api/v2/hosts?cursor=tail", lambda route: route.fulfill(
+        json={"items": [next_host]}), times=1)
+    button("새로 고침").click()
+    expect(page.locator(".devices summary")).to_contain_text("대기 시각 미확인")
+    selector.select_option("backlog")
+    expect(page.locator(".devices summary:visible")).to_have_count(0)
+    button("다음 항목").click()
+    expect(page.locator(".devices summary:visible")).to_contain_text("Clock-02")
+    expect(page.locator(".device-filter [role=status]")).to_have_text("불러온 2대 중 1대 표시")
+    selector.select_option("all")
+    expect(page.locator(".devices summary:visible")).to_have_count(2)
     # A failed sibling request must not convert unknown state to zero or hide
     # the usable panel. No background retries or polling are needed.
     for endpoint, intact, missing in [
@@ -110,7 +143,7 @@ def workflow(page):
     check_view()
     unit = page.locator("summary").filter(has_text="Demo-01")
     unit.click()
-    expect(page.get_by_text("수집 실패", exact=False).first).to_be_visible()
+    expect(page.locator(".devices dd").filter(has_text="수집 실패 · ")).to_be_visible()
     assert "OtherRing" not in page.inner_text("body")
     screenshot(page, "overview")
     unit.click()
@@ -139,12 +172,25 @@ def workflow(page):
     expect(page.get_by_label("대상 호스트")).to_have_value("h")
     expect(page.get_by_label("AppLocker SHA-256")).to_have_value("07" * 32)
     check_view()
+    expect(page.get_by_label("파일 종류", exact=True)).to_be_visible()
+    assert page.get_by_label("AppLocker SHA-256").evaluate("e => e.scrollWidth <= e.clientWidth")
     screenshot(page, "policy")
+    for width in (320, 720, 960, 1280):
+        page.set_viewport_size({"width": width, "height": 900})
+        check_view()
     button("결재함").click()
     check_view()
     expect(page.get_by_label("결정 사유")).to_have_count(0)
     first = page.locator("summary").filter(has_text="검토 대기").first
     first.click()
+    evidence = page.locator(".review-pair section").nth(1)
+    expect(evidence.locator("dd.digest")).to_have_count(2)
+    expect(evidence.locator("dd.digest").first).to_have_text("07" * 32)
+    expect(evidence.locator("dd").first).to_have_text("미보고")
+    expect(evidence.locator("dd").last).to_have_text("01" * 16)
+    page.set_viewport_size({"width": 320, "height": 844})
+    check_view()
+    page.set_viewport_size({"width": 1280, "height": 900})
     page.get_by_label("결정", exact=True).first.select_option("reject")
     page.get_by_label("결정 사유").first.fill("범위를 줄여 다시 요청하세요")
     button("결정 미리보기").click()
@@ -169,6 +215,7 @@ def workflow(page):
     page.locator("details[open]").get_by_label("결정 사유").fill("재고 확인용 1회")
     button("결정 미리보기").click()
     expect(page.get_by_text("최대 1회 사용", exact=False)).to_be_visible()
+    page.evaluate("window.scrollTo(0,0)")
     screenshot(page, "review")
     page.once("dialog", lambda d: d.accept())
     button("확인한 결정 제출").click()
