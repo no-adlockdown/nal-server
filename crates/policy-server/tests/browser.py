@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -36,24 +37,91 @@ def available(stack):
     return sock.getsockname()[1]
 
 
+def time_dashboard(page):
+    """Measure warm refreshes, including both data panels and one paint opportunity."""
+    samples = []
+    for _ in range(11):
+        elapsed = page.evaluate("""() => new Promise((resolve, reject) => {
+            const content = document.querySelector('#content');
+            const start = performance.now();
+            const timeout = setTimeout(() => reject(new Error("dashboard timeout")), 5000);
+            const observer = new MutationObserver(() => {
+                if (!content.querySelector(".metrics strong")) return;
+                const devices = content.querySelectorAll("summary");
+                if (![...devices].some(el => el.textContent.includes("Demo-01"))) return;
+                observer.disconnect();
+                clearTimeout(timeout);
+                requestAnimationFrame(() => requestAnimationFrame(() => {
+                    resolve(performance.now() - start);
+                }));
+            });
+            observer.observe(content, {subtree: true, childList: true});
+            document.querySelector('#refresh').click();
+        })""")
+        samples.append(round(elapsed, 1))
+    print("Dashboard warm median ms", statistics.median(samples[1:]), "samples", samples[1:])
+
+
 def workflow(page):
     def button(name):
         return page.get_by_role("button", name=name, exact=True)
 
     page.set_default_timeout(7000)
+
+    def check_view():
+        expect(page.locator("#content")).to_have_attribute("aria-busy", "false")
+        expect(page.locator("#updated")).to_contain_text(" 조회")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert page.evaluate("document.getAnimations().length === 0")
+        assert page.locator("nav [aria-current=true]").inner_text() == page.locator("#title").inner_text()
+
+    screenshot(page, "login")
     page.locator("#account").fill("alice")
     page.locator("#secret").fill("user-password")
     page.locator("#secret").press("Enter")
     expect(page.locator("#identity")).to_contain_text("Admin")
-    page.locator("summary").filter(has_text="Demo-01").click()
+    check_view()
+    expect(page.locator(".devices details dl")).to_have_count(0)
+    expect(page.locator(".devices summary")).to_have_count(2)
+    expect(page.locator(".devices summary").filter(has_text="Demo-02")).to_contain_text("상태 미보고")
+    screenshot(page, "dashboard")
+    if os.environ.get("NAL_TEST_TIMING") == "1":
+        time_dashboard(page)
+    for width in [320, 390, 720, 960, 1180, 1280]:
+        page.set_viewport_size({"width": width, "height": 900})
+        check_view()
+        if width == 390:
+            screenshot(page, "narrow")
+    # A failed sibling request must not convert unknown state to zero or hide
+    # the usable panel. No background retries or polling are needed.
+    for endpoint, intact, missing in [
+        ("hosts", ".metrics", ".devices summary"),
+        ("summary", ".devices summary", ".metrics"),
+    ]:
+        page.route("**/api/v2/" + endpoint, lambda route: route.abort(), times=1)
+        button("새로 고침").click()
+        expect(page.locator("#updated")).to_have_text("조회 실패")
+        expect(page.locator(intact).first).to_be_visible()
+        expect(page.locator(missing)).to_have_count(0)
+        button("알림 닫기").click()
+        expect(page.locator("#status")).to_be_hidden()
+        expect(page.locator(intact).first).to_be_visible()
+    button("새로 고침").click()
+    check_view()
+    unit = page.locator("summary").filter(has_text="Demo-01")
+    unit.click()
     expect(page.get_by_text("수집 실패", exact=False).first).to_be_visible()
     assert "OtherRing" not in page.inner_text("body")
     screenshot(page, "overview")
+    unit.click()
+    unit.click()
+    expect(page.locator(".devices details dl")).to_have_count(1)
     page.get_by_label("지원번호로 요청 추적").fill(ticket)
     button("이력 조회").click()
     expect(page.get_by_text("inventory", exact=True)).to_be_visible()
     expect(page.get_by_text("실행은 아직 예정되지 않았습니다.", exact=False)).to_be_visible()
     button("로그 검색 · 감사").click()
+    check_view()
     expect(button("다음 구간")).to_be_visible()
     button("다음 구간").click()
     page.locator("summary").filter(has_text="채널 기록 누락 가능성").click()
@@ -65,11 +133,16 @@ def workflow(page):
         button("검색").click()
     button("다음 구간").click()
     page.locator("summary").filter(has_text="setup.msi").click()
+    expect(button("이벤트로 규칙 초안 작성")).to_be_visible()
     screenshot(page, "event")
     button("이벤트로 규칙 초안 작성").click()
     expect(page.get_by_label("대상 호스트")).to_have_value("h")
     expect(page.get_by_label("AppLocker SHA-256")).to_have_value("07" * 32)
+    check_view()
+    screenshot(page, "policy")
     button("결재함").click()
+    check_view()
+    expect(page.get_by_label("결정 사유")).to_have_count(0)
     first = page.locator("summary").filter(has_text="검토 대기").first
     first.click()
     page.get_by_label("결정", exact=True).first.select_option("reject")
@@ -104,11 +177,22 @@ def workflow(page):
     expect(page.get_by_text("단기 실행 권한 준비 중", exact=False)).to_be_visible()
     expect(page.get_by_text("현재 표시할 단기 권한 영수증이 없습니다.")).to_be_visible()
     screenshot(page, "trace")
+    for name in ["파일 · 디렉터리 권한", "AD 사용자 · 그룹"]:
+        button(name).click()
+        check_view()
+    button("결재함").click()
+    page.get_by_label("표시할 요청").select_option("all")
+    check_view()
+    button("운영 현황").click()
+    check_view()
+    page.locator(".metrics button").click()
+    expect(page.get_by_label("표시할 요청")).to_have_value("pending")
+    check_view()
     page.set_viewport_size({"width": 390, "height": 844})
     page.emulate_media(forced_colors="active")
     button("운영 현황").click()
     expect(page.get_by_label("지원번호로 요청 추적")).to_be_visible()
-    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    check_view()
     page.keyboard.press("Tab")
     assert page.evaluate("document.activeElement !== document.body")
     screenshot(page, "contrast")
