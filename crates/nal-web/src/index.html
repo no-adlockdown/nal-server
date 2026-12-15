@@ -8,14 +8,179 @@
     <script type="module" src="/console.js"></script>
   </head>
   <body>
-    <header>
-      <strong>NAL <span>관리 콘솔</span></strong>
-      <div>
-        <span id="identity"></span> <button id="logout" hidden>로그아웃</button>
-      </div>
-    </header>
+    <!-- Tabler Icons 3.24.0, outline subset. Source: https://github.com/tabler/tabler-icons
+MIT License
+
+Copyright (c) 2020-2024 Paweł Kuna
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+    -->
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="0"
+      height="0"
+      aria-hidden="true"
+      class="symbols"
+    >
+      <symbol id="i-shield-check" viewBox="0 0 24 24">
+        <path
+          d="M11.46 20.846a12 12 0 0 1 -7.96 -14.846a12 12 0 0 0 8.5 -3a12 12 0 0 0 8.5 3a12 12 0 0 1 -.09 7.06"
+        />
+        <path d="M15 19l2 2l4 -4" />
+      </symbol>
+      <symbol id="i-layout-dashboard" viewBox="0 0 24 24">
+        <path
+          d="M5 4h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1"
+        />
+        <path
+          d="M5 16h4a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1"
+        />
+        <path
+          d="M15 12h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1"
+        />
+        <path
+          d="M15 4h4a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1"
+        />
+      </symbol>
+      <symbol id="i-inbox" viewBox="0 0 24 24">
+        <path
+          d="M4 4m0 2a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z"
+        />
+        <path d="M4 13h3l3 3h4l3 -3h3" />
+      </symbol>
+      <symbol id="i-shield-lock" viewBox="0 0 24 24">
+        <path
+          d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3"
+        />
+        <path d="M12 11m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
+        <path d="M12 12l0 2.5" />
+      </symbol>
+      <symbol id="i-folder-check" viewBox="0 0 24 24">
+        <path
+          d="M11 19h-6a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v4"
+        />
+        <path d="M15 19l2 2l4 -4" />
+      </symbol>
+      <symbol id="i-report-search" viewBox="0 0 24 24">
+        <path d="M8 5h-2a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h5.697" />
+        <path d="M18 12v-5a2 2 0 0 0 -2 -2h-2" />
+        <path
+          d="M8 3m0 2a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v0a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2z"
+        />
+        <path d="M8 11h4" />
+        <path d="M8 15h3" />
+        <path d="M16.5 17.5m-2.5 0a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0" />
+        <path d="M18.5 19.5l2.5 2.5" />
+      </symbol>
+      <symbol id="i-users-group" viewBox="0 0 24 24">
+        <path d="M10 13a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
+        <path d="M8 21v-1a2 2 0 0 1 2 -2h4a2 2 0 0 1 2 2v1" />
+        <path d="M15 5a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
+        <path d="M17 10h2a2 2 0 0 1 2 2v1" />
+        <path d="M5 5a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
+        <path d="M3 13v-1a2 2 0 0 1 2 -2h2" />
+      </symbol>
+      <symbol id="i-user-circle" viewBox="0 0 24 24">
+        <path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" />
+        <path d="M12 10m-3 0a3 3 0 1 0 6 0a3 3 0 1 0 -6 0" />
+        <path
+          d="M6.168 18.849a4 4 0 0 1 3.832 -2.849h4a4 4 0 0 1 3.834 2.855"
+        />
+      </symbol>
+      <symbol id="i-logout-2" viewBox="0 0 24 24">
+        <path
+          d="M10 8v-2a2 2 0 0 1 2 -2h7a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-7a2 2 0 0 1 -2 -2v-2"
+        />
+        <path d="M15 12h-12l3 -3" />
+        <path d="M6 15l-3 -3" />
+      </symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24">
+        <path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" />
+        <path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" />
+      </symbol>
+      <symbol id="i-clipboard-list" viewBox="0 0 24 24">
+        <path
+          d="M9 5h-2a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-12a2 2 0 0 0 -2 -2h-2"
+        />
+        <path
+          d="M9 3m0 2a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v0a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2z"
+        />
+        <path d="M9 12l.01 0" />
+        <path d="M13 12l2 0" />
+        <path d="M9 16l.01 0" />
+        <path d="M13 16l2 0" />
+      </symbol>
+      <symbol id="i-device-desktop-off" viewBox="0 0 24 24">
+        <path
+          d="M8 4h12a1 1 0 0 1 1 1v10a1 1 0 0 1 -1 1m-4 0h-12a1 1 0 0 1 -1 -1v-10a1 1 0 0 1 1 -1"
+        />
+        <path d="M7 20h10" />
+        <path d="M9 16v4" />
+        <path d="M15 16v4" />
+        <path d="M3 3l18 18" />
+      </symbol>
+      <symbol id="i-stack-2" viewBox="0 0 24 24">
+        <path d="M12 4l-8 4l8 4l8 -4l-8 -4" />
+        <path d="M4 12l8 4l8 -4" />
+        <path d="M4 16l8 4l8 -4" />
+      </symbol>
+      <symbol id="i-alert-triangle" viewBox="0 0 24 24">
+        <path d="M12 9v4" />
+        <path
+          d="M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z"
+        />
+        <path d="M12 16h.01" />
+      </symbol>
+      <symbol id="i-arrow-right" viewBox="0 0 24 24">
+        <path d="M5 12l14 0" />
+        <path d="M13 18l6 -6" />
+        <path d="M13 6l6 6" />
+      </symbol>
+      <symbol id="i-device-desktop" viewBox="0 0 24 24">
+        <path
+          d="M3 5a1 1 0 0 1 1 -1h16a1 1 0 0 1 1 1v10a1 1 0 0 1 -1 1h-16a1 1 0 0 1 -1 -1v-10z"
+        />
+        <path d="M7 20h10" />
+        <path d="M9 16v4" />
+        <path d="M15 16v4" />
+      </symbol>
+      <symbol id="i-search" viewBox="0 0 24 24">
+        <path d="M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0" />
+        <path d="M21 21l-6 -6" />
+      </symbol>
+      <symbol id="i-activity" viewBox="0 0 24 24">
+        <path d="M3 12h4l3 8l4 -16l3 8h4" />
+      </symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24">
+        <path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" />
+        <path d="M12 7v5l3 3" />
+      </symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24">
+        <path d="M6 9l6 6l6 -6" />
+      </symbol>
+    </svg>
     <main id="login">
       <form id="loginform">
+        <div class="brand">
+          <svg aria-hidden="true"><use href="#i-shield-check" /></svg>NAL
+          <span>관리 콘솔</span>
+        </div>
         <h1>관리자 로그인</h1>
         <label
           >로그인 방식<select id="method">
@@ -35,15 +200,37 @@
       </form>
     </main>
     <div id="workspace" hidden>
-      <nav aria-label="관리 메뉴"></nav>
+      <aside>
+        <div class="brand">
+          <svg aria-hidden="true"><use href="#i-shield-check" /></svg>NAL
+          <span>관리 콘솔</span>
+        </div>
+        <nav aria-label="관리 메뉴"></nav>
+        <div class="account">
+          <svg aria-hidden="true"><use href="#i-user-circle" /></svg>
+          <div id="identity"></div>
+          <button id="logout" hidden>
+            <svg aria-hidden="true"><use href="#i-logout-2" /></svg>로그아웃
+          </button>
+        </div>
+      </aside>
       <main>
         <div class="title">
           <h1 id="title"></h1>
-          <button id="refresh">새로 고침</button>
+          <div class="sync">
+            <span id="updated"></span>
+            <button id="refresh">
+              <svg aria-hidden="true"><use href="#i-refresh" /></svg
+              ><span id="refreshLabel">새로 고침</span>
+            </button>
+          </div>
         </div>
-        <section id="content"></section>
+        <section id="content" aria-labelledby="title"></section>
       </main>
     </div>
-    <output id="status" role="status"></output>
+    <div class="notice-bar" hidden>
+      <output id="status" role="status"></output>
+      <button id="dismiss" type="button" aria-label="알림 닫기">닫기</button>
+    </div>
   </body>
 </html>
