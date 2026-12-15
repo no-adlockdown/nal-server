@@ -4,6 +4,13 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>NAL 관리 콘솔</title>
+    <link
+      rel="preload"
+      as="font"
+      type="font/woff2"
+      href="/console.woff2"
+      crossorigin
+    />
     <link rel="stylesheet" href="/console.css" />
     <script type="module" src="/console.js"></script>
   </head>
@@ -43,58 +50,6 @@ SOFTWARE.
           d="M11.46 20.846a12 12 0 0 1 -7.96 -14.846a12 12 0 0 0 8.5 -3a12 12 0 0 0 8.5 3a12 12 0 0 1 -.09 7.06"
         />
         <path d="M15 19l2 2l4 -4" />
-      </symbol>
-      <symbol id="i-layout-dashboard" viewBox="0 0 24 24">
-        <path
-          d="M5 4h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1"
-        />
-        <path
-          d="M5 16h4a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1"
-        />
-        <path
-          d="M15 12h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1"
-        />
-        <path
-          d="M15 4h4a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1"
-        />
-      </symbol>
-      <symbol id="i-inbox" viewBox="0 0 24 24">
-        <path
-          d="M4 4m0 2a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z"
-        />
-        <path d="M4 13h3l3 3h4l3 -3h3" />
-      </symbol>
-      <symbol id="i-shield-lock" viewBox="0 0 24 24">
-        <path
-          d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3"
-        />
-        <path d="M12 11m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
-        <path d="M12 12l0 2.5" />
-      </symbol>
-      <symbol id="i-folder-check" viewBox="0 0 24 24">
-        <path
-          d="M11 19h-6a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v4"
-        />
-        <path d="M15 19l2 2l4 -4" />
-      </symbol>
-      <symbol id="i-report-search" viewBox="0 0 24 24">
-        <path d="M8 5h-2a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h5.697" />
-        <path d="M18 12v-5a2 2 0 0 0 -2 -2h-2" />
-        <path
-          d="M8 3m0 2a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v0a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2z"
-        />
-        <path d="M8 11h4" />
-        <path d="M8 15h3" />
-        <path d="M16.5 17.5m-2.5 0a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0" />
-        <path d="M18.5 19.5l2.5 2.5" />
-      </symbol>
-      <symbol id="i-users-group" viewBox="0 0 24 24">
-        <path d="M10 13a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
-        <path d="M8 21v-1a2 2 0 0 1 2 -2h4a2 2 0 0 1 2 2v1" />
-        <path d="M15 5a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
-        <path d="M17 10h2a2 2 0 0 1 2 2v1" />
-        <path d="M5 5a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
-        <path d="M3 13v-1a2 2 0 0 1 2 -2h2" />
       </symbol>
       <symbol id="i-user-circle" viewBox="0 0 24 24">
         <path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" />
@@ -188,7 +143,10 @@ SOFTWARE.
             <option value="token">로컬 관리자 토큰</option>
           </select></label
         ><label id="accountLabel"
-          >계정<input id="account" autocomplete="username" /></label
+          >계정<input
+            id="account"
+            autocomplete="username"
+            placeholder="계정 이름" /></label
         ><label
           ><span id="secretLabel">암호</span
           ><input
@@ -200,20 +158,28 @@ SOFTWARE.
       </form>
     </main>
     <div id="workspace" hidden>
-      <aside>
-        <div class="brand">
-          <svg aria-hidden="true"><use href="#i-shield-check" /></svg>NAL
-          <span>관리 콘솔</span>
+      <header>
+        <div class="topbar">
+          <div class="brand">
+            <svg aria-hidden="true"><use href="#i-shield-check" /></svg>NAL
+            <span>관리 콘솔</span>
+          </div>
+          <nav aria-label="관리 메뉴"></nav>
+          <div class="account">
+            <details class="profile">
+              <summary aria-label="내 계정과 역할">
+                <svg aria-hidden="true"><use href="#i-user-circle" /></svg>
+                <span id="role"></span>
+                <svg aria-hidden="true"><use href="#i-chevron-down" /></svg>
+              </summary>
+              <div id="identity"></div>
+            </details>
+            <button id="logout" hidden>
+              <svg aria-hidden="true"><use href="#i-logout-2" /></svg>로그아웃
+            </button>
+          </div>
         </div>
-        <nav aria-label="관리 메뉴"></nav>
-        <div class="account">
-          <svg aria-hidden="true"><use href="#i-user-circle" /></svg>
-          <div id="identity"></div>
-          <button id="logout" hidden>
-            <svg aria-hidden="true"><use href="#i-logout-2" /></svg>로그아웃
-          </button>
-        </div>
-      </aside>
+      </header>
       <main>
         <div class="title">
           <h1 id="title"></h1>

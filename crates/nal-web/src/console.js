@@ -188,6 +188,8 @@ function signedOut() {
   $("login").hidden = false;
   $("logout").hidden = true;
   $("identity").textContent = "";
+  $("role").textContent = "";
+  profile.open = false;
 }
 function signedIn(a) {
   actor = a;
@@ -196,6 +198,7 @@ function signedIn(a) {
   $("logout").hidden = false;
   const identity = $("identity");
   identity.replaceChildren();
+  $("role").textContent = a.role;
   el("strong", a.role, identity);
   el("span", a.sid, identity);
   stream?.close();
@@ -237,28 +240,29 @@ $("logout").onclick = () =>
   });
 $("refresh").onclick = () => action(render);
 const nav = document.querySelector("nav");
-const menuIcons = [
-  "layout-dashboard",
-  "inbox",
-  "shield-lock",
-  "folder-check",
-  "report-search",
-  "users-group",
-];
-for (const [title, indices] of [
-  ["모니터링", [0, 1, 4]],
-  ["정책 및 관리", [2, 3, 5]],
-]) {
-  el("div", title, nav);
-  for (const i of indices) {
-    const item = button(views[i], () => go(i), nav);
-    item.dataset.page = i;
-    item.prepend(icon(menuIcons[i]));
+const profile = document.querySelector(".profile");
+profile.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && profile.open) {
+    profile.open = false;
+    profile.querySelector("summary").focus();
   }
+});
+document.addEventListener("click", (e) => {
+  if (profile.open && !profile.contains(e.target)) profile.open = false;
+});
+profile.addEventListener("focusout", (e) => {
+  if (e.relatedTarget && !profile.contains(e.relatedTarget))
+    profile.open = false;
+});
+for (const i of [0, 1, 4, 2, 3, 5]) {
+  const item = button(views[i], () => go(i), nav);
+  item.dataset.page = i;
 }
 async function records(parent, resource, row, first, afterBatch) {
   const list = el("div", null, parent);
   list.className = "records";
+  let shown = false;
+  let empty;
   async function load(cursor) {
     const result =
       !cursor && first
@@ -271,10 +275,20 @@ async function records(parent, resource, row, first, afterBatch) {
           );
     const batch = document.createDocumentFragment();
     for (const item of result.items) row(batch, item);
+    // A folder-only view can filter out an entire page of file requests.
+    if (batch.childElementCount) shown = true;
     list.append(batch);
     afterBatch?.();
-    if (!result.items.length && !cursor)
-      el("p", "조회된 항목이 없습니다.", list).className = "empty";
+    if (shown) {
+      empty?.remove();
+      empty = null;
+    } else {
+      empty ??= el("p", null, list);
+      empty.className = "empty";
+      empty.textContent = result.next_cursor
+        ? "불러온 항목 중 표시할 내용이 없습니다. 다음 항목을 확인하세요."
+        : "조회된 항목이 없습니다.";
+    }
     if (result.next_cursor) {
       const more = button(
         "다음 항목",
@@ -872,7 +886,7 @@ async function policy(p) {
       file.download = "bundle.json";
     },
     wrap,
-  );
+  ).className = "primary";
   el("h2", "발행 검토", p);
   await records(p, "policy-previews", (parent, row) => {
     const box = el("details", null, parent);
@@ -1062,7 +1076,7 @@ function support(parent, initial = "") {
   line.className = "actions";
   const id = field(line, "지원번호로 요청 추적");
   id.parentElement.prepend(icon("search"));
-  id.placeholder = "사용자가 받은 지원번호 입력";
+  id.placeholder = "지원번호를 입력하세요";
   id.value = initial;
   id.maxLength = 128;
   const out = el("div", null, wrap);
@@ -1177,7 +1191,7 @@ async function overview(p) {
   check.classList.add("checks");
   const summary = api("summary").then(
     (s) => {
-      overviewMetrics(metrics, s);
+      overviewMetrics(metrics, s, bar);
       const totals = el("small", null, heading);
       if (s.hosts > 0) {
         const meter = el("meter", null, totals);
@@ -1214,34 +1228,59 @@ async function overview(p) {
     },
   );
   const results = await Promise.allSettled([summary, list]);
+  // Keep the two requests independent. Shortcuts require a working host list.
+  if (results[1].status === "fulfilled") {
+    for (const item of metrics.querySelectorAll("[data-filter]"))
+      item.disabled = false;
+  }
   const failure = results.find((result) => result.status === "rejected");
   if (failure) throw failure.reason;
 }
-function overviewMetrics(strip, s) {
+function overviewMetrics(strip, s, bar) {
   strip.className = "metrics";
-  for (const [title, n, glyph, tone] of [
-    ["검토 대기", s.pending, "clipboard-list", ""],
-    ["연결 끊김", s.offline, "device-desktop-off", "bad"],
-    ["전송 적체", s.backlog, "stack-2", "wait"],
-    ["수집 오류", s.errors, "alert-triangle", "bad"],
+  for (const [title, n, glyph, tone, filter] of [
+    ["검토 대기", s.pending, "clipboard-list", "", ""],
+    ["연결 끊김", s.offline, "device-desktop-off", "bad", "offline"],
+    ["전송 적체", s.backlog, "stack-2", "wait", "backlog"],
+    ["수집 오류", s.errors, "alert-triangle", "bad", "failed"],
   ]) {
-    const pending = glyph === "clipboard-list";
-    const item = pending
-      ? button(
-          "",
-          () => {
-            showPending = true;
-            return go(1);
-          },
-          strip,
-        )
-      : el("div", null, strip);
+    const pending = !filter;
+    let item;
+    if (pending) {
+      item = button(
+        "",
+        () => {
+          showPending = true;
+          return go(1);
+        },
+        strip,
+      );
+      item.className = "inbox";
+    } else if (n > 0) {
+      item = button(
+        "",
+        () => {
+          const select = bar.querySelector("select");
+          select.value = filter;
+          select.dispatchEvent(new Event("change"));
+          select.focus({ preventScroll: true });
+          bar.scrollIntoView({ block: "nearest" });
+        },
+        strip,
+      );
+      item.dataset.filter = filter;
+      item.disabled = true;
+      item.setAttribute("aria-label", title + " " + n + "대 · 단말 보기");
+    } else {
+      item = el("div", null, strip);
+    }
     const label = el("span", title, item);
     label.prepend(icon(glyph));
     if (n && tone) label.className = tone;
     const count = el("strong", n, item);
     el("small", pending ? "건" : "대", count);
     if (pending) el("small", "결재함 열기", item).append(icon("arrow-right"));
+    else if (n > 0) item.append(icon("arrow-right"));
   }
 }
 function collectionChecks(check, s) {
@@ -1425,6 +1464,7 @@ async function search(p) {
   target.maxLength = 128;
   from.type = until.type = "datetime-local";
   const out = el("div", null, p);
+  out.className = "log-results";
   let request = 0;
   async function load(filters, cursor) {
     const current = ++request;
@@ -1623,7 +1663,9 @@ async function render() {
       await Promise.all([events, discovery, audit]);
     }
     if (selected === 5) {
-      el("p", "현재 역할 · " + actor.role, dest);
+      const toolbar = panel(dest);
+      toolbar.classList.add("directory-tools");
+      el("strong", "현재 역할 · " + actor.role, toolbar);
       button(
         "LDAPS 동기화",
         async () => {
@@ -1631,8 +1673,8 @@ async function render() {
           await render();
           report(r.count + "개 주체 동기화 완료");
         },
-        dest,
-      );
+        toolbar,
+      ).className = "primary";
       el("h2", "관리 역할 연결", dest);
       const roles = records(dest, "role-bindings", (p, d) =>
         facts(p, { "그룹 SID": d.group_sid, 역할: d.role, 링: d.ring }),
