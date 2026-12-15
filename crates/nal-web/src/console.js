@@ -108,15 +108,20 @@ function facts(parent, entries) {
   const grid = el("dl", null, parent);
   for (const [name, value] of Object.entries(entries)) {
     el("dt", name, grid);
-    el(
+    const dd = el(
       "dd",
-      value == null
+      value == null || value === ""
         ? "미보고"
         : typeof value === "object"
           ? writeJSON(value)
           : String(value),
       grid,
     );
+    if (typeof value === "string" && /^[a-fA-F0-9]{64}$/.test(value)) {
+      dd.className = "digest";
+      // Wrap exactly between halves where possible, preserving the copy buffer.
+      dd.replaceChildren(value.slice(0, 32), el("wbr"), value.slice(32));
+    }
   }
   return grid;
 }
@@ -251,7 +256,7 @@ for (const [title, indices] of [
     item.prepend(icon(menuIcons[i]));
   }
 }
-async function records(parent, resource, row, first) {
+async function records(parent, resource, row, first, afterBatch) {
   const list = el("div", null, parent);
   list.className = "records";
   async function load(cursor) {
@@ -267,6 +272,7 @@ async function records(parent, resource, row, first) {
     const batch = document.createDocumentFragment();
     for (const item of result.items) row(batch, item);
     list.append(batch);
+    afterBatch?.();
     if (!result.items.length && !cursor)
       el("p", "조회된 항목이 없습니다.", list).className = "empty";
     if (result.next_cursor) {
@@ -329,28 +335,43 @@ function populateReview(box, state, a) {
   const r = a.request,
     e = r.evidence || {};
   const history = el("div", null, box);
+  const pair = el("div", null, box);
+  pair.className = "review-pair";
+  const request = el("section", null, pair);
+  const heading = el("h2", "신청 내용", request);
   button(
     "지원번호로 진행 확인",
     () => {
       history.replaceChildren();
       support(history, a.id);
     },
-    box,
+    heading,
   );
-  facts(box, {
+  facts(request, {
     지원번호: a.id,
     요청자: r.user_sid,
     호스트: a.host,
     사유: r.reason,
-    인자: r.args,
-    "인자 해시": a.argv_digest,
-    "파일 SHA-256": hex(e.full_sha256),
+    인자: Array.isArray(r.args)
+      ? r.args.map((v) => writeJSON(v)).join("\n") || "인자 없음"
+      : r.args,
+    템플릿: r.template_id,
+    ...(r.acl_request ? { ACL: r.acl_request } : {}),
+  });
+  const evidence = el("section", null, pair);
+  el("h2", r.acl_request ? "폴더 확인 정보" : "파일 확인 정보", evidence);
+  facts(evidence, {
     "서명 게시자": e.publisher_dn,
     제조사: e.attribs?.company,
     버전: e.file_version,
-    "객체 ID": e.volume_file_id,
-    템플릿: r.template_id,
-    ACL: r.acl_request,
+    "파일 SHA-256": hex(e.full_sha256),
+    "인자 해시": a.argv_digest,
+    ...(Array.isArray(e.volume_file_id?.file_id)
+      ? {
+          "볼륨 번호": e.volume_file_id.volume,
+          "파일 ID": hex(e.volume_file_id.file_id),
+        }
+      : { "객체 ID": e.volume_file_id }),
   });
   if (e.msi_has_custom_actions)
     el("p", "MSI Custom Action은 WDAC UMCI에서 별도 허용이 필요합니다.", box);
@@ -436,6 +457,7 @@ function populateReview(box, state, a) {
   const note = field(decision, "결정 사유");
   note.parentElement.className = "note";
   const out = el("div", null, box);
+  out.className = "review-result";
   for (const i of [
     kind,
     matcher,
@@ -476,6 +498,7 @@ function populateReview(box, state, a) {
         )
       )
         throw Error("사용 한도를 확인할 수 없어 제출을 중단했습니다.");
+      el("h2", "제출 전 확인", out);
       facts(out, {
         결정: kind.selectedOptions[0].text,
         대상: a.target_path || a.host,
@@ -583,9 +606,10 @@ function blankBundle(host, ring) {
   };
 }
 function ruleEditor(parent, editor) {
-  const box = el("details", null, parent);
+  const disclosure = el("details", null, parent);
+  el("summary", "실행 규칙 편집", disclosure);
+  const box = el("div", null, disclosure);
   box.className = "editor";
-  el("summary", "실행 규칙 편집", box);
   const action = field(box, "동작", "select", [
     [1, "허용"],
     [2, "차단"],
@@ -610,6 +634,7 @@ function ruleEditor(parent, editor) {
     full = field(hashes, "전체 SHA-256"),
     ci = field(hashes, "CI SHA-256"),
     app = field(hashes, "AppLocker SHA-256");
+  hashes.className = "hash-fields";
   const attrs = el("div", null, box),
     property = field(attrs, "속성", "select", [
       ["product", "제품명"],
@@ -653,7 +678,7 @@ function ruleEditor(parent, editor) {
       box,
     );
     action.value = "2";
-    box.open = true;
+    disclosure.open = true;
     eventDraft = null;
     update();
   }
@@ -738,9 +763,11 @@ function ruleEditor(parent, editor) {
 async function policy(p) {
   const wrap = el("div", null, p);
   wrap.className = "panel policy";
+  const source = el("div", null, wrap);
+  source.className = "policy-controls";
   const hosts = (await api("hosts?limit=100")).items,
     select = field(
-      wrap,
+      source,
       "대상 호스트",
       "select",
       hosts.map((h) => [h.host, h.hostname + " · " + h.ring]),
@@ -794,18 +821,20 @@ async function policy(p) {
       );
     }
   }
-  button("대상 정책 불러오기", loadHost, wrap);
+  button("대상 정책 불러오기", loadHost, source);
   if (!editor.value) await loadHost();
   ruleEditor(wrap, editor);
   const raw = el("details", null, wrap);
   el("summary", "정책 원문과 관리 루트", raw);
   raw.append(editor);
-  const mode = field(wrap, "컬렉션 모드", "select", [
+  const collections = el("div", null, wrap);
+  collections.className = "policy-controls";
+  const mode = field(collections, "컬렉션 모드", "select", [
     ["Audit", "Audit · 감사"],
     ["Enforce", "Enforce · 강제"],
   ]);
   const col = field(
-    wrap,
+    collections,
     "컬렉션",
     "select",
     ["WDAC", "Exe", "Dll", "Msi", "Script", "Appx"].map((x) => [x, x]),
@@ -818,7 +847,7 @@ async function policy(p) {
         mode.value;
       editor.value = policyDraft = writeJSON(d, null, 2);
     },
-    wrap,
+    collections,
   );
   const manifest = field(wrap, "서명된 복구 매니페스트 (hex)", "textarea");
   const out = el("div", null, wrap);
@@ -925,10 +954,17 @@ async function jobStatus(parent, id) {
   }
   if (job.change) detail(box, "승인된 변경 내용", job.change);
 }
-const timeFormat = new Intl.DateTimeFormat("ko-KR", {
-  dateStyle: "medium",
-  timeStyle: "medium",
+// One unambiguous local clock for device, event and decision comparisons.
+const timeFormat = new Intl.DateTimeFormat("sv-SE", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
 });
+const zone = timeFormat.resolvedOptions().timeZone;
 function when(t) {
   if (!t) return "시각 미확인";
   const d = new Date(Number(t) * 1000);
@@ -1026,7 +1062,7 @@ function support(parent, initial = "") {
   line.className = "actions";
   const id = field(line, "지원번호로 요청 추적");
   id.parentElement.prepend(icon("search"));
-  id.placeholder = "사용자가 받은 요청 ID";
+  id.placeholder = "사용자가 받은 지원번호 입력";
   id.value = initial;
   id.maxLength = 128;
   const out = el("div", null, wrap);
@@ -1132,8 +1168,9 @@ async function overview(p) {
   grid.className = "overview";
   const devices = panel(grid);
   devices.classList.add("devices");
-  const heading = el("h2", "단말별 상태", devices);
-  heading.prepend(icon("device-desktop"));
+  const bar = el("div", null, devices);
+  bar.className = "device-tools";
+  const heading = el("h2", "단말별 상태", bar);
   const loading = el("p", "단말 목록 조회 중…", devices);
   loading.className = "empty";
   const check = panel(grid);
@@ -1169,7 +1206,7 @@ async function overview(p) {
   const list = api("hosts").then(
     (hosts) => {
       loading.remove();
-      return hostList(devices, hosts);
+      return hostList(devices, hosts, bar);
     },
     (error) => {
       loading.textContent = "단말 목록을 가져오지 못했습니다. 새로 고침하세요.";
@@ -1183,13 +1220,13 @@ async function overview(p) {
 function overviewMetrics(strip, s) {
   strip.className = "metrics";
   for (const [title, n, glyph, tone] of [
-    ["검토 대기", s.pending, "clipboard-list", "accent"],
+    ["검토 대기", s.pending, "clipboard-list", ""],
     ["연결 끊김", s.offline, "device-desktop-off", "bad"],
     ["전송 적체", s.backlog, "stack-2", "wait"],
     ["수집 오류", s.errors, "alert-triangle", "bad"],
   ]) {
     const pending = glyph === "clipboard-list";
-    const card = pending
+    const item = pending
       ? button(
           "",
           () => {
@@ -1199,49 +1236,106 @@ function overviewMetrics(strip, s) {
           strip,
         )
       : el("div", null, strip);
-    const mark = el("span", null, card);
-    mark.className = "mark " + (pending || n ? tone : "neutral");
-    mark.append(icon(glyph));
-    el("span", title, card);
-    const bottom = el("span", null, card);
-    bottom.className = "count";
-    const count = el("strong", n, bottom);
+    const label = el("span", title, item);
+    label.prepend(icon(glyph));
+    if (n && tone) label.className = tone;
+    const count = el("strong", n, item);
     el("small", pending ? "건" : "대", count);
-    if (pending) el("small", "결재함 열기", bottom).append(icon("arrow-right"));
+    if (pending) el("small", "결재함 열기", item).append(icon("arrow-right"));
   }
 }
 function collectionChecks(check, s) {
-  el("h2", "수집 점검", check).prepend(icon("activity"));
+  const issues = el("section", null, check);
+  el("h2", "수집 점검", issues).prepend(icon("activity"));
+  const rows = el("div", null, issues);
+  rows.className = "check-list";
   for (const [label, n] of [
-    ["수집 상태 미보고", s.unknown],
+    ["상태 미보고", s.unknown],
     ["채널 미확인", s.unconfirmed],
     ["수집 정체", s.stale],
-    ["대기 시작 시각 미상", s.queue_unknown],
+    ["대기 시각 미확인", s.queue_unknown],
   ]) {
-    const row = el("div", label, check);
-    badge(row, n + "대", n ? "wait" : "neutral");
+    const row = el("div", label, rows);
+    const count = el("strong", n + "대", row);
+    if (n) count.className = "wait";
   }
-  el(
-    "p",
-    s.offline || s.errors || s.stale || s.backlog
-      ? "단말 연결과 로그 서비스, 남은 디스크 공간을 확인하세요. 큐와 순번은 유지하세요."
-      : "미보고 단말은 이벤트가 없어도 정상 수집 여부를 알 수 없습니다.",
-    check,
-  );
-  const tools = el("footer", null, check);
-  button("로그 검색", () => go(4), tools);
-  button("정책 배포 확인", () => go(2), tools);
+  const note = s.errors
+    ? "수집 실패 단말을 펼쳐 오류가 발생한 채널과 시각을 확인하세요."
+    : s.offline
+      ? "연결이 끊긴 단말의 최근 보고 시각과 네트워크를 확인하세요."
+      : s.backlog || s.stale
+        ? "전송 대기량과 로그 서비스, 남은 디스크 공간을 확인하세요."
+        : s.unknown || s.unconfirmed || s.queue_unknown
+          ? "미보고 또는 미확인 항목이 있는 단말의 수집 상태를 확인하세요."
+          : "집계된 단말 수는 점검 항목별로 중복될 수 있습니다.";
+  if (s.hosts) el("p", note, issues);
   const directory = el("section", null, check);
-  el("strong", "디렉터리 마지막 정상 동기화", directory).prepend(icon("clock"));
-  el("span", when(s.directory), directory);
+  el("h2", "관리 작업", directory).prepend(icon("clock"));
+  el("span", "디렉터리 마지막 정상 동기화", directory);
+  el("time", when(s.directory), directory);
   if (!s.directory || Date.now() / 1000 - s.directory >= 1800)
     badge(directory, "인증 연결 점검 필요", "wait");
+  const tools = el("footer", null, directory);
+  button("로그 검색", () => go(4), tools);
+  button("정책 배포 확인", () => go(2), tools);
 }
-async function hostList(devices, hosts) {
+// Channel timestamps use zero for unknown and negative seconds for failures.
+// A missing queue timestamp is not evidence of a delay.
+function collectionState(m, now) {
+  if (!m) return ["상태 미보고", "neutral", false];
+  const channels = m.slice(3);
+  const backlog = m[0] >= 3276 || (m[0] > 0 && m[1] > 0 && now - m[1] >= 61);
+  if (channels.some((t) => t < 0)) return ["수집 실패", "bad", backlog];
+  if (channels.some((t) => t > now + 60))
+    return ["시계 확인 필요", "wait", backlog];
+  if (channels.some((t) => t > 0 && now - t > 180))
+    return ["수집 정체", "wait", backlog];
+  if (channels.length < 4 || channels.some((t) => !t))
+    return ["채널 미확인", "neutral", backlog];
+  if (backlog) return ["전송 적체", "wait", true];
+  if (m[0] > 0 && !m[1]) return ["대기 시각 미확인", "wait", false];
+  return ["최근 수집 정상", "ok", false];
+}
+async function hostList(devices, hosts, bar) {
+  const rows = [];
+  const hasMore = Boolean(hosts.next_cursor);
+  const filter = field(bar, "단말 필터", "select", [
+    ["all", "전체 상태"],
+    ["offline", "연결 끊김"],
+    ["failed", "수집 실패"],
+    ["backlog", "전송 적체"],
+    ["unreported", "상태 미보고"],
+  ]);
+  filter.parentElement.className = "device-filter";
+  const totals = el("span", null, filter.parentElement);
+  totals.setAttribute("role", "status");
+  let visible = 0;
+  function updateCount() {
+    totals.textContent =
+      filter.value === "all" && !hasMore
+        ? ""
+        : "불러온 " + rows.length + "대 중 " + visible + "대 표시";
+  }
+  function apply({ box, flags }) {
+    box.hidden = filter.value !== "all" && !flags[filter.value];
+    if (!box.hidden) visible++;
+  }
+  filter.onchange = () => {
+    visible = 0;
+    rows.forEach(apply);
+    updateCount();
+  };
   if (hosts.items.length) {
     const labels = el("div", null, devices);
     labels.className = "host-row captions";
-    for (const label of ["단말", "연결", "수집 상태", "정책"])
+    for (const label of [
+      "단말",
+      "연결",
+      "수집 상태",
+      "전송 대기",
+      "적용 정책",
+      "최근 보고",
+    ])
       el("span", label, labels);
   }
   await records(
@@ -1249,28 +1343,37 @@ async function hostList(devices, hosts) {
     "hosts",
     (list, h) => {
       const m = h.status?.telemetry_v1;
-      const now = Date.now() / 1000;
-      const warning = !m
-        ? "상태 미보고"
-        : m.slice(3).some((t) => !t || now - t > 180 || t > now + 60)
-          ? "채널 점검 필요"
-          : m[0] >= 3276 || (m[0] && (!m[1] || now - m[1] > 60))
-            ? "전송 점검 필요"
-            : "최근 수집 정상";
+      const now = Math.floor(Date.now() / 1000);
+      const [warning, tone, backlog] = collectionState(m, now);
       const b = el("details", null, list);
+      const flags = {
+        offline: !h.online,
+        failed: tone === "bad",
+        backlog,
+        unreported: !m,
+      };
+      const entry = { box: b, flags };
+      rows.push(entry);
+      apply(entry);
       const row = el("summary", null, b);
       row.className = "host-row";
-      el("strong", h.hostname, row);
+      const name = el("strong", null, row);
+      name.append(icon("device-desktop"));
+      el("span", h.hostname, name);
       badge(row, h.online ? "연결됨" : "연결 끊김", h.online ? "ok" : "bad");
-      badge(
+      badge(row, warning, tone);
+      const queued = el(
+        "span",
+        m ? m[0] + "묶음" + (backlog ? " · 적체" : "") : "미보고",
         row,
-        warning,
-        !m ? "neutral" : warning === "최근 수집 정상" ? "ok" : "wait",
       );
-      el("span", "v" + h.policy_version, row).setAttribute(
-        "aria-label",
-        "정책 v" + h.policy_version,
-      );
+      queued.className = "queue" + (backlog ? " wait" : "");
+      queued.setAttribute("aria-label", "전송 대기 " + queued.textContent);
+      const version = el("span", "v" + h.policy_version, row);
+      version.className = "version";
+      version.setAttribute("aria-label", "적용 정책 " + version.textContent);
+      const seen = el("time", when(h.seen), row);
+      seen.setAttribute("aria-label", "최근 보고 " + seen.textContent);
       row.append(icon("chevron-down"));
       onOpen(b, () => {
         const channels = [
@@ -1305,6 +1408,7 @@ async function hostList(devices, hosts) {
       });
     },
     hosts,
+    updateCount,
   );
 }
 async function search(p) {
@@ -1541,7 +1645,7 @@ async function render() {
     }
     if (current === epoch)
       $("updated").textContent =
-        new Date().toLocaleTimeString("ko-KR") + " 조회";
+        timeFormat.format(new Date()) + " 조회 · " + zone;
   } catch (error) {
     if (current === epoch) {
       $("updated").textContent = "조회 실패";
