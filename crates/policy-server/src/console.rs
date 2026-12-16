@@ -378,6 +378,10 @@ pub fn router(app: App, token: &str) -> Router {
             get(|| async { ([("content-type", "application/javascript")], nal_web::JS) }),
         )
         .route(
+            "/console.woff2",
+            get(|| async { ([("content-type", "font/woff2")], nal_web::FONT) }),
+        )
+        .route(
             "/console.css",
             get(|| async { ([("content-type", "text/css")], nal_web::CSS) }),
         )

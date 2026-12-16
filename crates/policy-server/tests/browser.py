@@ -75,6 +75,14 @@ def workflow(page):
         assert page.evaluate("document.getAnimations().length === 0")
         assert page.locator("nav [aria-current=true]").inner_text() == page.locator("#title").inner_text()
 
+    assert page.evaluate("""async () => {
+        await document.fonts.ready;
+        const fonts = await document.fonts.load('700 24px "NAL Console"', '관리자 로그인');
+        const fetched = performance.getEntriesByType("resource").filter(e =>
+            new URL(e.name).pathname === "/console.woff2");
+        return fonts.length === 1 && fetched.length === 1 &&
+            fetched[0].encodedBodySize > 0 && fetched[0].encodedBodySize < 100 * 1024;
+    }""")
     screenshot(page, "login")
     page.locator("#account").fill("alice")
     page.locator("#secret").fill("user-password")
@@ -85,15 +93,34 @@ def workflow(page):
     expect(page.locator(".devices summary")).to_have_count(2)
     expect(page.locator(".devices summary").filter(has_text="Demo-02")).to_contain_text("상태 미보고")
     screenshot(page, "dashboard")
+    role = page.locator(".profile summary")
+    role.click()
+    expect(page.locator("#identity")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#identity")).to_be_hidden()
+    expect(role).to_be_focused()
     if os.environ.get("NAL_TEST_TIMING") == "1":
         time_dashboard(page)
-    for width in [320, 390, 720, 761, 940, 960, 1011, 1180, 1280]:
+    for width in [320, 360, 390, 540, 541, 720, 800, 801, 940, 1050, 1051, 1180, 1280]:
         page.set_viewport_size({"width": width, "height": 900})
         check_view()
+        assert page.locator("nav button:visible").count() == 6
+        if width == 320:
+            role.click()
+            check_view()
+            page.locator("#title").click()
+            expect(page.locator("#identity")).to_be_hidden()
         if width == 390:
             screenshot(page, "narrow")
     # The same host can have a failed channel and a queue backlog.
     selector = page.get_by_label("단말 필터")
+    for shortcut, host in [("failed", "Demo-01"), ("offline", "Demo-02"),
+                            ("backlog", "Demo-01")]:
+        page.locator(f'.metrics [data-filter="{shortcut}"]').click()
+        expect(selector).to_be_focused()
+        expect(selector).to_have_value(shortcut)
+        expect(page.locator(".devices summary:visible")).to_have_count(1)
+        expect(page.locator(".devices summary:visible")).to_contain_text(host)
     for value, expected in [("failed", "Demo-01"), ("backlog", "Demo-01"),
                             ("offline", "Demo-02"), ("unreported", "Demo-02")]:
         selector.select_option(value)
@@ -136,6 +163,8 @@ def workflow(page):
         expect(page.locator("#updated")).to_have_text("조회 실패")
         expect(page.locator(intact).first).to_be_visible()
         expect(page.locator(missing)).to_have_count(0)
+        if endpoint == "hosts":
+            expect(page.locator(".metrics [data-filter]").first).to_be_disabled()
         button("알림 닫기").click()
         expect(page.locator("#status")).to_be_hidden()
         expect(page.locator(intact).first).to_be_visible()
@@ -224,15 +253,21 @@ def workflow(page):
     expect(page.get_by_text("단기 실행 권한 준비 중", exact=False)).to_be_visible()
     expect(page.get_by_text("현재 표시할 단기 권한 영수증이 없습니다.")).to_be_visible()
     screenshot(page, "trace")
-    for name in ["파일 · 디렉터리 권한", "AD 사용자 · 그룹"]:
+    for name, screen in [("파일 · 디렉터리 권한", "acl"), ("AD 사용자 · 그룹", "directory")]:
         button(name).click()
         check_view()
+        if screen == "acl":
+            expect(page.locator(".records").first.locator(".empty")).to_be_visible()
+        screenshot(page, screen)
+        page.set_viewport_size({"width": 320, "height": 800})
+        check_view()
+        page.set_viewport_size({"width": 1280, "height": 900})
     button("결재함").click()
     page.get_by_label("표시할 요청").select_option("all")
     check_view()
     button("운영 현황").click()
     check_view()
-    page.locator(".metrics button").click()
+    page.locator(".metrics .inbox").click()
     expect(page.get_by_label("표시할 요청")).to_have_value("pending")
     check_view()
     page.set_viewport_size({"width": 390, "height": 844})
@@ -245,6 +280,12 @@ def workflow(page):
     screenshot(page, "contrast")
     button("로그아웃").click()
     expect(page.locator("#login")).to_be_visible()
+    expect(page.locator("#identity")).to_be_empty()
+    expect(page.locator("#role")).to_be_empty()
+    page.route("**/console.woff2", lambda route: route.abort(), times=1)
+    page.reload()
+    expect(page.locator("#loginform")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
 with ExitStack() as stack:
