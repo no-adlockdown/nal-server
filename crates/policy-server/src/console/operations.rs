@@ -155,15 +155,17 @@ pub(super) async fn trace(
     }
     let mut conn = w.app.read().map_err(db)?;
     let c = conn.transaction().map_err(db)?;
-    let raw:String=c.query_row("SELECT json_object('id',a.id,'host',a.host,'hostname',h.hostname,'ring',h.ring,
+    let as_of_ms = server_ms();
+    let raw:String=c.query_row(&format!("SELECT json_object('id',a.id,'host',a.host,'hostname',h.hostname,'ring',h.ring,
  'requester',json_extract(a.request,'$.user_sid'),'reason',json_extract(a.request,'$.reason'),
- 'target',f.target_path,'requested',f.created,'expires',f.exp,'state',a.state,'reviewer',d.actor_sid,
+ 'target',a.target_path,'requested',a.created,'expires',a.exp,'state',a.review_state,'reviewer',d.actor_sid,
+ 'request_expired',json(iif(a.review_state<>a.state,'true','false')),'as_of_ms',?4,
  'note',a.note,'decided',d.decided_at,'kind',j.kind,'job',j.id,'phase',j.state,'version',j.version,
  'grant',g.state)
- FROM approvals a JOIN hosts h ON h.id=a.host LEFT JOIN approval_facts f ON f.approval_id=a.id
+ FROM {APPROVAL_ROWS} a JOIN hosts h ON h.id=a.host
  LEFT JOIN decision d ON d.approval_id=a.id LEFT JOIN jobs j ON j.approval_id=a.id
  LEFT JOIN signed_grant g ON g.id=j.id AND g.host=a.host AND g.approval_id=a.id
- WHERE a.id=? AND h.ring IN(SELECT value FROM json_each(?))",params![id,serde_json::to_string(&actor.rings).map_err(db)?],|r|r.get(0)).optional().map_err(db)?.ok_or_else(||fail(StatusCode::NOT_FOUND,"RequestNotFound"))?;
+ WHERE a.id=?2 AND h.ring IN(SELECT value FROM json_each(?3))"),params![as_of_ms/1000,id,serde_json::to_string(&actor.rings).map_err(db)?,as_of_ms],|r|r.get(0)).optional().map_err(db)?.ok_or_else(||fail(StatusCode::NOT_FOUND,"RequestNotFound"))?;
     let mut item: Value = serde_json::from_str(&raw).map_err(db)?;
     if !matches!(actor.role.as_str(), "Admin" | "Approver" | "AclAdmin") {
         for field in ["requester", "reviewer"] {
@@ -229,17 +231,21 @@ pub(super) async fn trace(
 pub(super) async fn summary(State(w): State<Web>, Extension(actor): Extension<Actor>) -> Api {
     let c = w.app.read().map_err(db)?;
     let rings = serde_json::to_string(&actor.rings).map_err(db)?;
-    let raw:String=c.query_row("WITH visible AS (SELECT * FROM hosts WHERE ring IN (SELECT value FROM json_each(?)))
- SELECT json_object('hosts',count(*),'offline',count(*) FILTER(WHERE seen<=unixepoch()-180),
+    let as_of_ms = server_ms();
+    let raw:String=c.query_row(&format!("WITH visible AS (SELECT * FROM hosts WHERE ring IN (SELECT value FROM json_each(?2))),
+ queue AS (SELECT count(*) AS total, min(exp) AS deadline FROM {APPROVAL_ROWS}
+           WHERE state='pending' AND review_state='pending' AND host IN(SELECT id FROM visible))
+ SELECT json_object('hosts',count(*),'offline',count(*) FILTER(WHERE seen<=?1-180),
  'unknown',count(*) FILTER(WHERE json_type(status,'$.telemetry_v1') IS NULL),
  'unconfirmed',count(*) FILTER(WHERE EXISTS(SELECT 1 FROM json_each(status,'$.telemetry_v1') WHERE key>=3 AND value=0)),
  'queue_unknown',count(*) FILTER(WHERE json_extract(status,'$.telemetry_v1[0]')>0 AND json_extract(status,'$.telemetry_v1[1]')=0),
- 'stale',count(*) FILTER(WHERE EXISTS(SELECT 1 FROM json_each(status,'$.telemetry_v1') WHERE key>=3 AND value>0 AND value<unixepoch()-180)),
+ 'stale',count(*) FILTER(WHERE EXISTS(SELECT 1 FROM json_each(status,'$.telemetry_v1') WHERE key>=3 AND value>0 AND value<?1-180)),
  'backlog',count(*) FILTER(WHERE json_extract(status,'$.telemetry_v1[0]')>=3276 OR
- (json_extract(status,'$.telemetry_v1[0]')>0 AND json_extract(status,'$.telemetry_v1[1]') BETWEEN 1 AND unixepoch()-61)),
+ (json_extract(status,'$.telemetry_v1[0]')>0 AND json_extract(status,'$.telemetry_v1[1]') BETWEEN 1 AND ?1-61)),
  'errors',count(*) FILTER(WHERE EXISTS(SELECT 1 FROM json_each(status,'$.telemetry_v1') WHERE key>=3 AND value<0)),
- 'pending',(SELECT count(*) FROM approvals WHERE state='pending' AND host IN(SELECT id FROM visible)),
- 'directory',(SELECT CASE WHEN healthy=1 THEN synced END FROM directory_state WHERE id=1)) FROM visible",[rings],|r|r.get(0)).map_err(db)?;
+ 'pending',(SELECT total FROM queue),'next_expiry',(SELECT deadline FROM queue),'as_of_ms',?3,
+ 'directory',(SELECT CASE WHEN healthy=1 THEN synced END FROM directory_state WHERE id=1)) FROM visible"),
+ params![as_of_ms/1000,rings,as_of_ms],|r|r.get(0)).map_err(db)?;
     Ok(Json(serde_json::from_str::<Value>(&raw).map_err(db)?).into_response())
 }
 

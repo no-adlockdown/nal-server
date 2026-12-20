@@ -569,8 +569,32 @@ impl AgentGateway for App {
         let q = r.into_inner();
         let mut c = self.conn().map_err(internal)?;
         let tx = c.transaction().map_err(internal)?;
-        let mut decision=tx.query_row("SELECT a.revision,a.state,g.envelope,a.note,j.error FROM approvals a LEFT JOIN signed_grant g ON g.approval_id=a.id LEFT JOIN jobs j ON j.approval_id=a.id WHERE a.host=? AND a.id=?",params![host,q.request_id],
-            |row| Ok(GetDecisionResponse{revision:row.get(0)?,state:row.get(1)?,raw_result:row.get::<_,Option<Vec<u8>>>(2)?.unwrap_or_default(),decision_note:row.get(3)?,error_code:row.get::<_,Option<String>>(4)?.unwrap_or_default()})).optional().map_err(internal)?.ok_or_else(||Status::not_found("request"))?;
+        // The agent ignores a repeated revision. A timed-out pending request
+        // projects one stable terminal revision without fabricating a decision.
+        let sql = format!(
+            "SELECT a.revision,a.review_state,g.envelope,a.note,j.error,a.review_state<>a.state
+             FROM {APPROVAL_ROWS} a
+             LEFT JOIN signed_grant g ON g.approval_id=a.id
+             LEFT JOIN jobs j ON j.approval_id=a.id WHERE a.host=?2 AND a.id=?3"
+        );
+        let mut decision = tx
+            .query_row(&sql, params![now(), host, q.request_id], |row| {
+                let expired: bool = row.get(5)?;
+                Ok(GetDecisionResponse {
+                    revision: row.get::<_, u64>(0)? + u64::from(expired),
+                    state: row.get(1)?,
+                    raw_result: if expired {
+                        Vec::new()
+                    } else {
+                        row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default()
+                    },
+                    decision_note: row.get(3)?,
+                    error_code: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                })
+            })
+            .optional()
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found("request"))?;
         if q.known_revision > decision.revision {
             return Err(Status::failed_precondition("revision ahead"));
         }

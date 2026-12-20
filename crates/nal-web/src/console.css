@@ -878,6 +878,13 @@ details[open] > summary > svg {
 .request-row {
   grid-template-columns: 2fr 1fr minmax(100px, 0.5fr) 16px;
 }
+.request-row small:not(:empty) {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  margin-top: 3px;
+}
 .event-row {
   grid-template-columns:
     minmax(130px, 1.35fr) 1.5fr 1fr minmax(145px, 1.35fr)
@@ -966,6 +973,13 @@ dd.digest {
 }
 .request-filter select {
   width: auto;
+}
+.expired-notice {
+  margin-bottom: 16px;
+  border-radius: 0 var(--action) var(--action) 0;
+}
+.expired-notice p {
+  margin: 6px 0 12px;
 }
 .decision,
 .filters,

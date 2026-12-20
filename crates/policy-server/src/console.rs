@@ -105,7 +105,26 @@ async fn guard(State(w): State<Web>, mut req: Request, next: Next) -> Api {
             }
         }
     };
-    if req.uri().path().rsplit('/').next() != Some("stream") {
+    // Deadline refreshes are passive reads, like the revision stream. They
+    // still go through all session and directory checks above.
+    let passive = req.method() == "GET" && string(req.headers(), "x-nal-passive") == Some("1");
+    if passive {
+        // A directory lookup may outlast a session or race a logout.
+        let active: bool = w
+            .app
+            .read()
+            .map_err(db)?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM admin_session
+             WHERE token_hash=?1 AND idle_exp>?2 AND exp>?2)",
+                params![hash, now()],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        if !active {
+            return Err(unauthorized());
+        }
+    } else if req.uri().path().rsplit('/').next() != Some("stream") {
         let touched = w
             .app
             .conn()
@@ -238,8 +257,15 @@ async fn me(Extension(actor): Extension<Actor>) -> Json<Actor> {
 #[derive(Deserialize)]
 struct Page {
     pending: Option<bool>,
+    expired: Option<bool>,
     limit: Option<u32>,
     cursor: Option<i64>,
+}
+fn server_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 async fn list(
     State(w): State<Web>,
@@ -248,8 +274,14 @@ async fn list(
     Query(page): Query<Page>,
 ) -> Api {
     let (table,projection)=match name.as_str(){
-        "hosts"=>("hosts","json_object('host',id,'hostname',hostname,'policy_version',version,'ring',ring,'status',json_remove(status,'$.nonce','$.receipts'),'collection_modes',json(observed_modes),'capabilities_v2',capabilities_v2,'online',seen>unixepoch()-180,'seen',seen)"),
-        "approvals"=>("approvals","json_object('id',id,'host',host,'state',state,'revision',revision,'request',json(request),'args',json_extract(request,'$.args'),'target_path',json_extract(request,'$.evidence.final_path'),'argv_digest',(SELECT lower(hex(argv_digest)) FROM approval_facts WHERE approval_id=id),'job_id',(SELECT jobs.id FROM jobs WHERE approval_id=approvals.id LIMIT 1),'template_id',json_extract(request,'$.template_id'),'msi_has_custom_actions',json_extract(request,'$.evidence.msi_has_custom_actions'))"),
+        "hosts"=>("hosts","json_object('host',id,'hostname',hostname,'policy_version',version,'ring',ring,'status',json_remove(status,'$.nonce','$.receipts'),'collection_modes',json(observed_modes),'capabilities_v2',capabilities_v2,'online',seen>?1-180,'seen',seen)"),
+        "approvals"=>(APPROVAL_ROWS,"json_object('id',id,'host',host,'state',review_state,
+            'request_expired',json(iif(review_state<>state,'true','false')),'requested',created,'expires',exp,
+            'revision',revision,'request',json(request),'args',json_extract(request,'$.args'),
+            'target_path',json_extract(request,'$.evidence.final_path'),
+            'argv_digest',CASE WHEN argv_digest IS NOT NULL THEN lower(hex(argv_digest)) END,
+            'job_id',(SELECT jobs.id FROM jobs WHERE approval_id=records.id LIMIT 1),
+            'template_id',json_extract(request,'$.template_id'),'msi_has_custom_actions',json_extract(request,'$.evidence.msi_has_custom_actions'))"),
         "policy-previews"=>("policy_preview","json_object('preview_digest',digest,'actor',actor,'ring',ring,'expires',expires)"),
         "role-bindings"=>("role_binding","json_object('group_sid',group_sid,'role',role,'ring',ring)"),
         "principals"=>("ad_principals","data"),"discovery"=>("discovery","json_object('host',host,'hash',hex(full_hash),'kind',kind,'last_seen',last_seen)"),
@@ -259,25 +291,36 @@ async fn list(
         _=>return Err(fail(StatusCode::NOT_FOUND,"UnknownResource"))};
     let n = page.limit.unwrap_or(50).clamp(1, 100);
     let filter = match name.as_str() {
-        "policy-previews" => "expires>unixepoch() AND ring IN(SELECT value FROM json_each(?3))",
-        "hosts" | "role-bindings" => "ring IN(SELECT value FROM json_each(?3))",
-        "approvals" if page.pending==Some(true)=>"state='pending' AND host IN(SELECT id FROM hosts WHERE ring IN(SELECT value FROM json_each(?3)))",
+        "policy-previews" => "expires>?1 AND ring IN(SELECT value FROM json_each(?4))",
+        "hosts" | "role-bindings" => "ring IN(SELECT value FROM json_each(?4))",
         "discovery" | "approvals" | "acl-status" | "acl-grants" => {
-            "host IN(SELECT id FROM hosts WHERE ring IN(SELECT value FROM json_each(?3)))"
+            "host IN(SELECT id FROM hosts WHERE ring IN(SELECT value FROM json_each(?4)))"
         }
         "admin-audit" => {
-            "json_extract(CAST(event AS TEXT),'$.ring') IN(SELECT value FROM json_each(?3))"
+            "json_extract(CAST(event AS TEXT),'$.ring') IN(SELECT value FROM json_each(?4))"
         }
-        _ => "?3 IS NOT NULL",
+        _ => "?4 IS NOT NULL",
     };
-    let sql=format!("SELECT rowid,{projection} FROM {table} WHERE rowid<?1 AND {filter} ORDER BY rowid DESC LIMIT ?2");
+    let queue = match (name.as_str(), page.pending, page.expired) {
+        ("approvals", Some(true), Some(true)) => return Err(invalid()),
+        ("approvals", Some(true), _) => " AND state='pending' AND review_state='pending'",
+        ("approvals", _, Some(true)) => " AND state='pending' AND review_state='expired'",
+        _ => "",
+    };
+    let sql = format!(
+        "SELECT rowid,{projection} FROM {table} AS records
+         WHERE rowid<?2 AND {filter}{queue} ORDER BY rowid DESC LIMIT ?3"
+    );
     let conn = w.app.read().map_err(db)?;
     let mut stmt = conn.prepare(&sql).map_err(db)?;
+    let rings = serde_json::to_string(&actor.rings).map_err(db)?;
+    let as_of_ms = server_ms();
     let mut rows = stmt
         .query(params![
+            as_of_ms / 1000,
             page.cursor.unwrap_or(i64::MAX),
             n + 1,
-            serde_json::to_string(&actor.rings).map_err(db)?
+            rings
         ])
         .map_err(db)?;
     let mut items = Vec::new();
@@ -316,11 +359,22 @@ async fn list(
         items.push(item);
     }
     let tag = hex::encode(sha256(&serde_json::to_vec(&items).map_err(db)?));
-    Ok((
-        [("etag", format!("\"{tag}\""))],
-        Json(json!({"items":items,"next_cursor":next,"as_of":now()})),
-    )
-        .into_response())
+    let mut result =
+        json!({"items":items,"next_cursor":next,"as_of":as_of_ms/1000,"as_of_ms":as_of_ms});
+    // The expired tab has no pending rows from which it could derive its
+    // next refresh. Only expose a deadline from the viewer's own rings.
+    if name == "approvals" && page.expired == Some(true) && page.cursor.is_none() {
+        let sql = format!(
+            "SELECT min(exp) FROM {APPROVAL_ROWS}
+            WHERE state='pending' AND review_state='pending'
+            AND host IN(SELECT id FROM hosts WHERE ring IN(SELECT value FROM json_each(?2)))"
+        );
+        let deadline: Option<i64> = conn
+            .query_row(&sql, params![as_of_ms / 1000, rings], |r| r.get(0))
+            .map_err(db)?;
+        result["next_expiry"] = json!(deadline);
+    }
+    Ok(([("etag", format!("\"{tag}\""))], Json(result)).into_response())
 }
 async fn sync(State(w): State<Web>, Extension(actor): Extension<Actor>) -> Api {
     if !permits(&actor, "sync") {
@@ -432,10 +486,54 @@ struct Facts {
     host: String,
     revision: u64,
     state: String,
+    expires: i64,
     policy: Option<(m2::BundleV2, Vec<u8>)>,
 }
+impl Facts {
+    // Call only after checking role, ring and self-approval. A completed
+    // decision stays completed even after the original request deadline.
+    fn require_pending(&self, at: i64) -> std::result::Result<(), Error> {
+        if self.state != "pending" {
+            return Err(fail(StatusCode::CONFLICT, "AlreadyDecided"));
+        }
+        if self.expires <= at {
+            return Err(fail(StatusCode::CONFLICT, "ApprovalExpired"));
+        }
+        Ok(())
+    }
+}
+fn review_access(
+    c: &Connection,
+    actor: &Actor,
+    id: &str,
+) -> std::result::Result<(String, String), Error> {
+    let (host, requester): (String, Option<String>) = c
+        .query_row(
+            "SELECT host,json_extract(request,'$.user_sid') FROM approvals WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(db)?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "RequestNotFound"))?;
+    let ring = require_host(c, actor, &host)?;
+    let requester = requester.ok_or_else(|| fail(StatusCode::CONFLICT, "ResubmitApproval"))?;
+    if requester.eq_ignore_ascii_case(&actor.sid) {
+        return Err(denied());
+    }
+    Ok((requester, ring))
+}
 fn facts(c: &Connection, id: &str) -> std::result::Result<Facts, Error> {
-    let (request,host,revision,state):(String,String,u64,String)=c.query_row("SELECT a.request,a.host,a.revision,a.state FROM approvals a JOIN approval_facts f ON a.id=f.approval_id WHERE a.id=? AND f.exp>?",params![id,now()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(db)?.ok_or_else(||fail(StatusCode::CONFLICT,"ResubmitApproval"))?;
+    let (request, host, revision, state, expires): (String, String, u64, String, i64) = c
+        .query_row(
+            "SELECT a.request,a.host,a.revision,a.state,f.exp FROM approvals a
+             JOIN approval_facts f ON a.id=f.approval_id WHERE a.id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(db)?
+        .ok_or_else(|| fail(StatusCode::CONFLICT, "ResubmitApproval"))?;
     let request = serde_json::from_str(&request).map_err(db)?;
     let observed=c.query_row("SELECT j.envelope,r.observed FROM hosts h JOIN bundle_targets t ON t.host=h.id AND t.version=h.version JOIN publish_job j ON j.version=t.version JOIN apply_receipt r ON r.host=t.host AND r.version=t.version WHERE h.id=? AND h.seen>? AND r.layer='Applied' AND r.state='Applied' AND h.capabilities_v2<>0 AND NOT EXISTS(SELECT 1 FROM bundle_targets pending WHERE pending.host=h.id AND pending.version>h.version)",params![host,now()-180],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Vec<u8>>(1)?))).optional().map_err(db)?;
     let mut policy = None;
@@ -454,6 +552,7 @@ fn facts(c: &Connection, id: &str) -> std::result::Result<Facts, Error> {
         host,
         revision,
         state,
+        expires,
         policy,
     })
 }
@@ -706,15 +805,17 @@ async fn preview(
         return Err(denied());
     }
     let c = w.app.conn().map_err(db)?;
+    review_access(&c, &actor, &id)?;
+    let f = facts(&c, &id)?;
+    f.require_pending(now())?;
+    let expires = (now() + 300).min(f.policy.as_ref().map_or(i64::MAX, |p| p.0.expires));
+    let mut data = preview_data(&f, &o, expires)?;
+    // The preview's original expiry is bound into a grant. A shorter review
+    // window must not change the lifetime of a grant approved in time.
+    data["review_until"] = json!(expires.min(f.expires));
     c.execute("DELETE FROM previews WHERE expires<=?", [now()])
         .map_err(db)?;
-    let f = facts(&c, &id)?;
-    require_host(&c, &actor, &f.host)?;
-    if f.request.user_sid.eq_ignore_ascii_case(&actor.sid) {
-        return Err(denied());
-    }
-    let expires = (now() + 300).min(f.policy.as_ref().map_or(i64::MAX, |p| p.0.expires));
-    let data = preview_data(&f, &o, expires)?;
+    f.require_pending(now())?;
     c.execute(
         "INSERT OR REPLACE INTO previews VALUES(?,?,?,?,?)",
         params![
@@ -802,22 +903,7 @@ async fn decide(
     );
     let mut c = w.app.conn().map_err(db)?;
     let tx = c.transaction().map_err(db)?;
-    let requester: String = tx
-        .query_row(
-            "SELECT json_extract(request,'$.user_sid') FROM approvals WHERE id=?",
-            [&id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db)?
-        .ok_or_else(invalid)?;
-    let host: String = tx
-        .query_row("SELECT host FROM approvals WHERE id=?", [&id], |r| r.get(0))
-        .map_err(db)?;
-    let ring = require_host(&tx, &actor, &host)?;
-    if requester.eq_ignore_ascii_case(&actor.sid) {
-        return Err(denied());
-    }
+    let (requester, ring) = review_access(&tx, &actor, &id)?;
     if let Some(response) = replay(&tx, &actor, key, &hash)? {
         return Ok(response);
     }
@@ -825,10 +911,18 @@ async fn decide(
     if expected != f.revision {
         return Err(fail(StatusCode::PRECONDITION_FAILED, "RevisionChanged"));
     }
-    if f.state != "pending" {
-        return Err(fail(StatusCode::CONFLICT, "AlreadyDecided"));
-    }
-    let (options,expires):(String,i64)=tx.query_row("SELECT options,expires FROM previews WHERE digest=? AND actor=? AND approval_id=? AND expires>?",params![d.preview_digest,actor.sid,id,now()],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?.ok_or_else(||fail(StatusCode::CONFLICT,"PreviewExpired"))?;
+    let checked_at = now();
+    f.require_pending(checked_at)?;
+    let (options, expires): (String, i64) = tx
+        .query_row(
+            "SELECT options,expires FROM previews
+             WHERE digest=? AND actor=? AND approval_id=? AND expires>?",
+            params![d.preview_digest, actor.sid, id, checked_at],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(db)?
+        .ok_or_else(|| fail(StatusCode::CONFLICT, "PreviewExpired"))?;
     let o: Options = serde_json::from_str(&options).map_err(db)?;
     if actor.role == "Approver" && o.action == "promote" && o.selector.as_deref() != Some("hash") {
         return Err(denied());
@@ -898,6 +992,11 @@ async fn decide(
         }
         _ => return Err(invalid()),
     };
+    let decided_at = now();
+    f.require_pending(decided_at)?;
+    if expires <= decided_at {
+        return Err(fail(StatusCode::CONFLICT, "PreviewExpired"));
+    }
     tx.execute(
         "INSERT INTO decision VALUES(?,?,?,?,?,?,?)",
         params![
@@ -907,7 +1006,7 @@ async fn decide(
             rev,
             options,
             hex::decode(&d.preview_digest).map_err(db)?,
-            now()
+            decided_at
         ],
     )
     .map_err(db)?;
@@ -931,7 +1030,7 @@ async fn decide(
     let result = json!({"id":id,"state":state,"revision":rev,"job_id":job});
     audit(
         &tx,
-        json!({"ring":ring,"actor":actor.sid,"request_id":id,"host":f.host,"decision":d.decision,"reviewed_policy":f.policy.as_ref().map(|p|p.0.version),"preview_digest":d.preview_digest,"argv_digest":hex::encode(f.request.argv_digest),"job":job,"revision":rev,"at":now()}),
+        json!({"ring":ring,"actor":actor.sid,"request_id":id,"host":f.host,"decision":d.decision,"reviewed_policy":f.policy.as_ref().map(|p|p.0.version),"preview_digest":d.preview_digest,"argv_digest":hex::encode(f.request.argv_digest),"job":job,"revision":rev,"at":decided_at}),
     )?;
     tx.execute(
         "INSERT INTO operation VALUES(?,?,?,?)",
@@ -1210,7 +1309,13 @@ async fn stream(State(w): State<Web>, Extension(actor): Extension<Actor>) -> Api
         .id(&rev)
         .data(rev.clone())
         .retry(Duration::from_secs(5));
-    Ok(Sse::new(tokio_stream::once(Ok::<_, std::convert::Infallible>(event))).into_response())
+    // Re-anchor open tabs after sleep without a second polling loop.
+    let time = Event::default().event("time").data(server_ms().to_string());
+    Ok(Sse::new(tokio_stream::iter([
+        Ok::<_, std::convert::Infallible>(event),
+        Ok(time),
+    ]))
+    .into_response())
 }
 #[derive(Deserialize)]
 struct Revoke {
@@ -1278,6 +1383,7 @@ async fn revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod expiry;
     #[tokio::test]
     async fn downloads_hold_permits_until_body_completion_or_drop() -> Result<()> {
         let f = Fixture::new()?;
@@ -1388,6 +1494,9 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Result<Self> {
+            Self::expiring(now() + 3600)
+        }
+        fn expiring(expires: i64) -> Result<Self> {
             let dir = tempfile::tempdir()?;
             let keydir = dir.path().join("keys");
             keys::init(&keydir, &dir.path().join("offline"), "localhost")?;
@@ -1433,8 +1542,8 @@ mod tests {
                         request.argv_digest,
                         request.template_id,
                         request.evidence.as_ref().unwrap().encode_to_vec(),
-                        now(),
-                        now() + 3600
+                        expires - 86400,
+                        expires
                     ],
                 )?;
             }
@@ -1509,6 +1618,8 @@ mod tests {
                 params![req.request_id, serde_json::to_string(&req)?],
             )?;
             c.execute("INSERT INTO approval_facts SELECT ?,rev,action,target_path,args_json,argv_digest,template_id,evidence,scope,created,exp FROM approval_facts WHERE approval_id=?",params![req.request_id,REQUEST])?;
+            expiry::copy_request(&c, "archived", "h", "pending", Some(now() - 600))?;
+            expiry::copy_request(&c, "private", "x", "pending", Some(now() - 600))?;
             let e = json!({"sequence":1,"provider":"Microsoft-Windows-AppLocker","event_id":8006,"timestamp":now(),"received_at":now(),"user_sid":USER,"path":"demo/setup.msi","authenticode_sha256":vec![7u8;32]});
             c.execute(
                 "INSERT INTO audit_events VALUES('h',1,?,zeroblob(32))",
