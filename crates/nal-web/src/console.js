@@ -30,7 +30,13 @@ const views = [
   "로그 검색 · 감사",
   "AD 사용자 · 그룹",
 ];
-let showPending = true;
+let requestFilter = "pending";
+const expiredAdvice =
+  "결재 기한이 지나 승인하거나 반려할 수 없습니다. 여전히 필요하면 신청자에게 단말에서 재신청하도록 안내하고 새 지원번호로 검토하세요.";
+const resubmitAdvice =
+  "검토에 필요한 정보가 없는 이전 신청입니다. 신청자에게 단말에서 재신청하도록 안내하세요.";
+const previewAdvice =
+  "미리보기 유효 시간이 지났습니다. 결정 내용을 확인하고 미리보기를 새로 만드세요.";
 let page = 0,
   actor,
   stream,
@@ -38,6 +44,60 @@ let page = 0,
   policyDraft = "",
   eventDraft;
 let csrf = sessionStorage.getItem("nal-csrf") || "";
+
+// Only server samples set the time. The monotonic clock measures elapsed
+// time between responses, even when the workstation clock is wrong.
+let serverOffset = -Infinity,
+  lastSample = -Infinity,
+  deadlinesQueued = false,
+  deadlineTimer;
+const deadlines = new Map();
+function reached(seconds) {
+  return (
+    Number.isSafeInteger(seconds) &&
+    seconds * 1000 <= performance.now() + serverOffset
+  );
+}
+function updateDeadlines() {
+  clearTimeout(deadlineTimer);
+  let next = Infinity;
+  for (const [node, { seconds, run }] of deadlines) {
+    if (!node.isConnected) deadlines.delete(node);
+    else if (reached(seconds)) {
+      deadlines.delete(node);
+      run();
+    } else next = Math.min(next, seconds * 1000);
+  }
+  if (Number.isFinite(next) && Number.isFinite(serverOffset))
+    deadlineTimer = setTimeout(
+      updateDeadlines,
+      Math.min(2147483647, Math.ceil(next - serverOffset - performance.now())),
+    );
+}
+function serverSample(ms, started = performance.now()) {
+  // A slower, earlier query must not move the clock behind a newer sample.
+  if (!Number.isSafeInteger(ms) || started < lastSample) return;
+  lastSample = started;
+  serverOffset = ms - performance.now();
+  updateDeadlines();
+}
+function onDeadline(node, seconds, run) {
+  if (!Number.isSafeInteger(seconds)) return;
+  deadlines.set(node, { seconds, run });
+  // Rows in a document fragment are attached at the end of their batch.
+  if (deadlinesQueued) return;
+  deadlinesQueued = true;
+  queueMicrotask(() => {
+    deadlinesQueued = false;
+    updateDeadlines();
+  });
+}
+function clearDeadlines() {
+  clearTimeout(deadlineTimer);
+  deadlines.clear();
+}
+document.addEventListener("visibilitychange", updateDeadlines);
+window.addEventListener("pageshow", updateDeadlines);
 function el(tag, text, parent) {
   const n = document.createElement(tag);
   if (text != null) n.textContent = text;
@@ -134,6 +194,8 @@ function hex(bytes) {
   );
 }
 async function api(path, body, headers = {}) {
+  const started = performance.now();
+  const session = csrf;
   const r = await fetch("/api/v2/" + path, {
     method: body === undefined ? "GET" : "POST",
     headers: {
@@ -145,27 +207,38 @@ async function api(path, body, headers = {}) {
   });
   if (r.status === 204) return {};
   const data = readJSON(await r.text());
+  if (session !== csrf) throw Error("세션이 변경되었습니다.");
   if (!r.ok) {
     if (r.status === 401) signedOut();
     const reason = {
       RequestNotFound: "현재 관리 범위에서 해당 지원번호를 찾지 못했습니다.",
       RequiresPolicyPublication:
         "현재 정책에서 허용되지 않습니다. 정책 검토가 먼저 필요합니다.",
-      PreviewExpired: "검토 시간이 지났습니다. 미리보기를 새로 만드세요.",
+      PreviewExpired: previewAdvice,
+      ApprovalExpired: expiredAdvice,
+      ResubmitApproval: resubmitAdvice,
+      PreviewChanged: "미리보기 내용이 변경되었습니다. 다시 검토하세요.",
+      IdempotencyConflict:
+        "이전에 제출한 내용과 다릅니다. 결정 이력을 확인하세요.",
       AlreadyDecided: "이미 결정되었습니다. 새로 고침하세요.",
     }[data.code];
-    throw Error(
+    const error = Error(
       reason ||
         {
           401: "로그인 정보 또는 세션을 확인하세요.",
           403: "이 작업을 수행할 권한이 없습니다.",
+          409: "현재 상태와 충돌합니다. 새로 고침 후 변경 내용을 확인하세요.",
           412: "내용이 변경되었습니다. 새로 고침하세요.",
           422: "입력 형식과 범위를 확인하세요.",
           429: "요청이 많습니다. 잠시 후 다시 시도하세요.",
         }[r.status] ||
         "처리할 수 없습니다 · " + r.status,
     );
+    error.code = data.code;
+    error.status = r.status;
+    throw error;
   }
+  serverSample(data?.as_of_ms, started);
   return data;
 }
 function mutation(rev, key = crypto.randomUUID()) {
@@ -173,13 +246,17 @@ function mutation(rev, key = crypto.randomUUID()) {
 }
 function signedOut() {
   epoch++;
+  clearDeadlines();
+  checking.clear();
+  lastSample = performance.now();
+  serverOffset = -Infinity;
   $("updated").textContent = "";
   $("content").removeAttribute("aria-busy");
   stream?.close();
   actor = null;
   policyDraft = "";
   eventDraft = null;
-  showPending = true;
+  requestFilter = "pending";
   page = 0;
   $("content").replaceChildren();
   csrf = "";
@@ -203,6 +280,7 @@ function signedIn(a) {
   el("span", a.sid, identity);
   stream?.close();
   stream = new EventSource("/api/v2/stream");
+  stream.addEventListener("time", (e) => serverSample(Number(e.data)));
   let last = "";
   stream.addEventListener("revision", (e) => {
     if (last && last !== e.data)
@@ -262,22 +340,27 @@ async function records(parent, resource, row, first, afterBatch) {
   const list = el("div", null, parent);
   list.className = "records";
   let shown = false;
-  let empty;
-  async function load(cursor) {
+  let empty, more;
+  async function load(cursor, refresh = false) {
     const result =
-      !cursor && first
+      !cursor && first && !refresh
         ? first
         : await api(
             resource +
               (cursor
                 ? (resource.includes("?") ? "&" : "?") + "cursor=" + cursor
                 : ""),
+            undefined,
+            refresh ? passive : {},
           );
+    if (!list.isConnected) return;
     const batch = document.createDocumentFragment();
     for (const item of result.items) row(batch, item);
     // A folder-only view can filter out an entire page of file requests.
-    if (batch.childElementCount) shown = true;
-    list.append(batch);
+    const added = batch.childElementCount;
+    if (added) shown = true;
+    if (refresh) list.prepend(batch);
+    else list.append(batch);
     afterBatch?.();
     if (shown) {
       empty?.remove();
@@ -289,16 +372,16 @@ async function records(parent, resource, row, first, afterBatch) {
         ? "불러온 항목 중 표시할 내용이 없습니다. 다음 항목을 확인하세요."
         : "조회된 항목이 없습니다.";
     }
-    if (result.next_cursor) {
-      const more = button(
-        "다음 항목",
-        async () => {
-          await load(result.next_cursor);
-          more.remove();
-        },
-        list,
+    // Prepend new expirations without replacing an expanded history or
+    // losing the existing cursor when the refreshed page overlaps it.
+    if (!cursor)
+      onDeadline(list, result.next_expiry, () =>
+        action(() => load(null, true)),
       );
-    }
+    if (refresh && (added < result.items.length || !result.next_cursor)) return;
+    more?.remove();
+    if (result.next_cursor)
+      more = button("다음 항목", () => load(result.next_cursor), list);
   }
   await load();
 }
@@ -309,43 +392,155 @@ function detail(p, label, data) {
   onOpen(box, () => pretty(body, data));
   return box;
 }
+// Re-read the status when a deadline passes. Another reviewer may have
+// decided the request since this tab loaded. Never repeat a write.
+const passive = { "x-nal-passive": "1" };
+const checking = new Map();
+function watchRequest(node, record, lock, show) {
+  if (record.state !== "pending") return;
+  onDeadline(node, record.expires, async () => {
+    if (record.state !== "pending") return;
+    lock();
+    const id = record.id;
+    const check =
+      checking.get(id) ||
+      api("trace/" + encodeURIComponent(id), undefined, passive);
+    checking.set(id, check);
+    let latest;
+    try {
+      latest = await check;
+    } catch {
+      // Remain read-only until an explicit refresh succeeds.
+    } finally {
+      if (checking.get(id) === check) checking.delete(id);
+    }
+    if (node.isConnected && record.state === "pending") show(latest);
+  });
+}
+function requestPhase(r) {
+  return r.request_expired ? "신청 만료" : phase(r.state);
+}
+function requestHint(r) {
+  if (r.request_expired) return expiredAdvice;
+  if (r.state === "pending" && r.expires == null) return resubmitAdvice;
+  return "";
+}
 async function approvals(p, aclOnly = false) {
   let resource = "approvals";
+  const filter = aclOnly ? "all" : requestFilter;
   if (!aclOnly) {
     const toggle = field(p, "표시할 요청", "select", [
       ["pending", "검토 대기만"],
+      ["expired", "신청 만료"],
       ["all", "전체 이력"],
     ]);
     toggle.parentElement.className = "request-filter";
-    toggle.value = showPending ? "pending" : "all";
+    toggle.value = filter;
     toggle.onchange = () => {
-      showPending = toggle.value === "pending";
+      requestFilter = toggle.value;
       action(render);
     };
-    if (showPending) resource += "?pending=true";
+    if (filter !== "all") resource += "?" + filter + "=true";
   }
+  const notice = el("div", null, p);
+  notice.setAttribute("role", "status");
+  let movedCount = 0;
+  function moved(id) {
+    movedCount++;
+    if (movedCount > 1) {
+      notice.firstChild.textContent =
+        "만료된 신청 " + movedCount + "건을 검토 대기에서 제외했습니다.";
+      return;
+    }
+    notice.className = "notice expired-notice";
+    el("strong", "신청 만료 · 지원번호 " + id, notice);
+    el("p", expiredAdvice, notice);
+    button(
+      "만료된 신청 보기",
+      () => {
+        requestFilter = "expired";
+        return render();
+      },
+      notice,
+    );
+  }
+  const shown = new Set();
   await records(p, resource, (parent, a) => {
     if (aclOnly && !a.request.acl_request) return;
+    if (filter === "expired") {
+      if (shown.has(a.id)) return;
+      shown.add(a.id);
+    }
     const r = a.request,
       box = el("details", null, parent);
     const summary = el("summary", null, box);
     summary.className = "request-row";
-    el("strong", a.target_path || r.acl_request?.root_id || a.id, summary);
-    el("span", a.host, summary);
-    const state = badge(
+    const title = el(
+      "strong",
+      a.target_path || r.acl_request?.root_id || a.id,
       summary,
-      phase(a.state),
-      a.state === "pending"
-        ? "wait"
-        : a.state === "rejected"
-          ? "bad"
-          : "neutral",
     );
+    const deadline = el("small", null, title);
+    el("span", a.host, summary);
+    const state = badge(summary, "");
+    state.setAttribute("aria-live", "polite");
     summary.append(icon("chevron-down"));
-    onOpen(box, () => populateReview(box, state, a));
+    const hint = el("p", null, box);
+    hint.className = "notice";
+    function showStatus() {
+      state.textContent = requestPhase(a);
+      state.className =
+        "badge " +
+        (a.state === "pending"
+          ? "wait"
+          : a.state === "rejected" || a.request_expired
+            ? "bad"
+            : "neutral");
+      deadline.textContent = a.request_expired
+        ? when(a.expires) + " 만료 · 단말에서 재신청 필요"
+        : a.state === "pending" && a.expires
+          ? "결재 기한 " + when(a.expires)
+          : "";
+      hint.textContent = requestHint(a);
+      hint.hidden = !hint.textContent;
+    }
+    function stopReview() {
+      box
+        .querySelectorAll(".decision, .review-result")
+        .forEach((n) => n.remove());
+      state.textContent = "상태 확인 중";
+    }
+    function resolved(latest) {
+      if (!latest || latest.state === "pending") {
+        a.state = "unconfirmed";
+        state.textContent = "상태 확인 필요";
+        hint.textContent =
+          "결재 기한이 지났습니다. 새로 고침하여 최종 상태를 확인하세요.";
+        hint.hidden = false;
+        return;
+      }
+      a.state = latest.state;
+      a.request_expired = latest.request_expired;
+      a.job_id = latest.job;
+      if (a.request_expired && filter === "pending") {
+        box.remove();
+        moved(a.id);
+      } else showStatus();
+    }
+    function expiredResponse(error) {
+      if (error.status !== 409 || error.code !== "ApprovalExpired")
+        return false;
+      deadlines.delete(box);
+      stopReview();
+      resolved({ state: "expired", request_expired: true });
+      return true;
+    }
+    showStatus();
+    watchRequest(box, a, stopReview, resolved);
+    onOpen(box, () => populateReview(box, a, showStatus, expiredResponse));
   });
 }
-function populateReview(box, state, a) {
+function populateReview(box, a, showStatus, expiredResponse) {
   const r = a.request,
     e = r.evidence || {};
   const history = el("div", null, box);
@@ -363,6 +558,8 @@ function populateReview(box, state, a) {
   );
   facts(request, {
     지원번호: a.id,
+    "신청 시각": when(a.requested),
+    "결재 기한": when(a.expires),
     요청자: r.user_sid,
     호스트: a.host,
     사유: r.reason,
@@ -391,8 +588,12 @@ function populateReview(box, state, a) {
     el("p", "MSI Custom Action은 WDAC UMCI에서 별도 허용이 필요합니다.", box);
   if (a.job_id)
     button("배포와 적용 확인", async () => jobStatus(box, a.job_id), box);
+  function reviewable() {
+    updateDeadlines();
+    return box.isConnected && a.state === "pending" && !reached(a.expires);
+  }
   if (
-    a.state !== "pending" ||
+    !reviewable() ||
     !a.argv_digest ||
     ["Auditor", "Bootstrap"].includes(actor.role)
   )
@@ -488,6 +689,7 @@ function populateReview(box, state, a) {
   button(
     "결정 미리보기",
     async () => {
+      if (!reviewable()) return;
       out.replaceChildren();
       const revision = edits;
       const options = { action: kind.value };
@@ -499,11 +701,18 @@ function populateReview(box, state, a) {
         options.mask = parseInt(aclMask.value, 16);
         options.acl_expires = Number(aclExpiry.value);
       }
-      const v = await api(
-        "approvals/" + encodeURIComponent(a.id) + "/preview",
-        options,
-      );
-      if (revision !== edits || kind.value !== options.action) return;
+      let v;
+      try {
+        v = await api(
+          "approvals/" + encodeURIComponent(a.id) + "/preview",
+          options,
+        );
+      } catch (error) {
+        if (!box.isConnected || expiredResponse(error)) return;
+        throw error;
+      }
+      if (!reviewable() || revision !== edits || kind.value !== options.action)
+        return;
       if (
         kind.value === "grant" &&
         !(
@@ -524,14 +733,15 @@ function populateReview(box, state, a) {
             : kind.value === "reject"
               ? "신청 반려 · 권한 부여 없음"
               : "정책 검토와 발행 후 적용",
-        "검토 기한": when(v.expires),
+        "검토 기한": when(v.review_until ?? v.expires),
       });
       for (const warning of v.warnings) el("p", warning, out);
       detail(out, "변경 상세", v.layer_diff);
       const headers = mutation(a.revision);
-      button(
+      const submit = button(
         "확인한 결정 제출",
         async () => {
+          if (!reviewable() || !submit.isConnected) return;
           if (!note.value.trim()) {
             note.focus();
             throw Error("결정 사유를 입력하세요.");
@@ -551,6 +761,8 @@ function populateReview(box, state, a) {
             )
           )
             return;
+          // A native confirmation dialog can block timers past the deadline.
+          if (!reviewable() || !submit.isConnected) return;
           let j;
           try {
             j = await api(
@@ -563,6 +775,7 @@ function populateReview(box, state, a) {
               headers,
             );
           } catch (error) {
+            if (!box.isConnected || expiredResponse(error)) return;
             out.replaceChildren();
             el(
               "strong",
@@ -573,11 +786,16 @@ function populateReview(box, state, a) {
             support(out, a.id);
             return;
           }
+          if (!box.isConnected) return;
+          deadlines.delete(box);
+          if (a.state === "pending" || a.state === "unconfirmed")
+            a.state = j.state;
+          showStatus();
           for (const n of box.querySelectorAll("input,select,button"))
             n.disabled = true;
-          state.textContent = phase(j.state);
-          state.className =
-            "badge " + (j.state === "rejected" ? "bad" : "neutral");
+          // The server may have committed in time while the response was
+          // still in transit when the review controls were removed.
+          if (!out.isConnected) box.append(out);
           out.replaceChildren();
           el("strong", "결정 접수 · " + phase(j.state), out);
           support(out, a.id);
@@ -585,7 +803,12 @@ function populateReview(box, state, a) {
             button("작업 상태 조회", async () => jobStatus(out, j.job_id), out);
         },
         out,
-      ).className = kind.value === "reject" ? "reject" : "primary";
+      );
+      submit.className = kind.value === "reject" ? "reject" : "primary";
+      if (v.expires < a.expires)
+        onDeadline(submit, v.expires, () => {
+          out.replaceChildren(el("strong", previewAdvice));
+        });
     },
     decision,
   ).className = "primary";
@@ -988,6 +1211,7 @@ function phase(v) {
   return (
     {
       pending: "검토 대기",
+      expired: "권한 만료",
       rejected: "반려",
       Queued: "서명 대기",
       Signed: "서명 완료 · 전달 대기",
@@ -1029,6 +1253,8 @@ function panel(parent) {
   return n;
 }
 function nextAction(r) {
+  const hint = requestHint(r);
+  if (hint) return hint;
   if (r.state === "pending")
     return "검토 대기 중입니다. 결재함에서 대상과 사유를 확인하세요. 실행은 아직 예정되지 않았습니다.";
   if (r.state === "rejected" || r.kind === "reject")
@@ -1089,86 +1315,105 @@ function support(parent, initial = "") {
         throw Error("지원번호를 입력하세요.");
       }
       const r = await api("trace/" + encodeURIComponent(id.value.trim()));
-      el("h2", "요청 · " + phase(r.state), out);
-      facts(out, {
-        지원번호: r.id,
-        호스트: r.hostname + " · " + r.host,
-        링: r.ring,
-        대상: r.target,
-        요청자: r.requester,
-        "요청 시각": when(r.requested),
-        "요청 사유": r.reason || "정보 없음 또는 제한됨",
-        결재자: r.reviewer,
-        "결정 사유": r.note || "정보 없음 또는 제한됨",
-        "결재 시각": when(r.decided),
-      });
-      el("strong", nextAction(r), out);
-      if (!r.kind || r.kind === "reject") {
-        out.tabIndex = -1;
-        out.focus();
-        return;
-      }
-      el(
-        "h2",
-        r.kind === "grant"
-          ? "결재 시점의 정책과 새 단기 권한"
-          : "변경한 정책의 적용 상태",
-        out,
-      );
-      facts(out, {
-        작업: r.job,
-        "진행 상태": phase(r.phase),
-        "정책 버전": r.version,
-        "정책 적용":
-          r.apply
-            .map((x) =>
-              x.failed
-                ? "실패 · 단말 상태 점검"
-                : x.ok
-                  ? "적용 확인"
-                  : phase(x.phase),
-            )
-            .join(" / ") || "영수증 없음",
-        ...(r.kind === "grant" ? { "단기 권한 서명": phase(r.grant) } : {}),
-      });
-      if (r.kind !== "grant") {
-        out.tabIndex = -1;
-        out.focus();
-        return;
-      }
-      el("h2", "단말 영수증 · 최신순", out);
-      if (r.truncated)
-        el(
-          "p",
-          "최근 작업 기록 64개에서만 표시합니다. 이전 이력은 관리자 감사 로그에서 확인하세요.",
-          out,
-        );
-      if (!r.receipts.length)
-        el("p", "현재 표시할 단기 권한 영수증이 없습니다.", out);
-      for (const x of r.receipts) {
-        const label = x.failed
-          ? "실행 실패 · 권한 소진 여부를 확인하세요"
-          : x.phase === "GrantConsumed" && x.pid
-            ? "프로세스 시작 확인 · PID " + x.pid
-            : phase(x.phase);
-        el("strong", label, out);
-        facts(out, {
-          "영수증 순번": x.seq,
-          발생: when(x.occurred),
-          수신: when(x.received),
-          "감사 번호": x.audit,
-        });
-      }
-      el(
-        "p",
-        "승인이나 권한 소진만으로 실행을 확인할 수 없습니다. 시작 기록은 종료 결과를 포함하지 않습니다.",
-        out,
-      );
+      showTrace(r);
       out.tabIndex = -1;
       out.focus();
     },
     line,
   );
+  function showTrace(r) {
+    out.replaceChildren();
+    if (!r) {
+      el(
+        "strong",
+        "결재 기한이 지났습니다. 이력을 다시 조회해 최종 상태를 확인하세요.",
+        out,
+      );
+      return;
+    }
+    const title = el("h2", "요청 · " + requestPhase(r), out);
+    title.setAttribute("aria-live", "polite");
+    facts(out, {
+      지원번호: r.id,
+      호스트: r.hostname + " · " + r.host,
+      링: r.ring,
+      대상: r.target,
+      요청자: r.requester,
+      "요청 시각": when(r.requested),
+      "결재 기한": when(r.expires),
+      "요청 사유": r.reason || "정보 없음 또는 제한됨",
+      ...(r.decided != null || (!r.request_expired && r.state !== "pending")
+        ? {
+            결재자: r.reviewer,
+            "결정 사유": r.note || "정보 없음 또는 제한됨",
+            "결재 시각": when(r.decided),
+          }
+        : { "결재 기록": "결정 없음" }),
+    });
+    const advice = el("strong", nextAction(r), out);
+    watchRequest(
+      title,
+      r,
+      () => {
+        title.textContent = "요청 · 상태 확인 중";
+        advice.textContent = "결재 기한이 지나 최종 상태를 확인하고 있습니다.";
+      },
+      showTrace,
+    );
+    if (!r.kind || r.kind === "reject") return;
+    el(
+      "h2",
+      r.kind === "grant"
+        ? "결재 시점의 정책과 새 단기 권한"
+        : "변경한 정책의 적용 상태",
+      out,
+    );
+    facts(out, {
+      작업: r.job,
+      "진행 상태": phase(r.phase),
+      "정책 버전": r.version,
+      "정책 적용":
+        r.apply
+          .map((x) =>
+            x.failed
+              ? "실패 · 단말 상태 점검"
+              : x.ok
+                ? "적용 확인"
+                : phase(x.phase),
+          )
+          .join(" / ") || "영수증 없음",
+      ...(r.kind === "grant" ? { "단기 권한 서명": phase(r.grant) } : {}),
+    });
+    if (r.kind !== "grant") return;
+    el("h2", "단말 영수증 · 최신순", out);
+    if (r.truncated)
+      el(
+        "p",
+        "최근 작업 기록 64개에서만 표시합니다. 이전 이력은 관리자 감사 로그에서 확인하세요.",
+        out,
+      );
+    if (!r.receipts.length)
+      el("p", "현재 표시할 단기 권한 영수증이 없습니다.", out);
+    for (const x of r.receipts) {
+      const label = x.failed
+        ? "실행 실패 · 권한 소진 여부를 확인하세요"
+        : x.phase === "GrantConsumed" && x.pid
+          ? "프로세스 시작 확인 · PID " + x.pid
+          : phase(x.phase);
+      el("strong", label, out);
+      facts(out, {
+        "영수증 순번": x.seq,
+        발생: when(x.occurred),
+        수신: when(x.received),
+        "감사 번호": x.audit,
+      });
+    }
+    el(
+      "p",
+      "승인이나 권한 소진만으로 실행을 확인할 수 없습니다. 시작 기록은 종료 결과를 포함하지 않습니다.",
+      out,
+    );
+  }
   find.className = "primary";
   id.onkeydown = (e) => {
     if (e.key === "Enter") find.click();
@@ -1250,7 +1495,7 @@ function overviewMetrics(strip, s, bar) {
       item = button(
         "",
         () => {
-          showPending = true;
+          requestFilter = "pending";
           return go(1);
         },
         strip,
@@ -1279,8 +1524,26 @@ function overviewMetrics(strip, s, bar) {
     if (n && tone) label.className = tone;
     const count = el("strong", n, item);
     el("small", pending ? "건" : "대", count);
-    if (pending) el("small", "결재함 열기", item).append(icon("arrow-right"));
-    else if (n > 0) item.append(icon("arrow-right"));
+    if (pending) {
+      count.setAttribute("aria-live", "polite");
+      el("small", "결재함 열기", item).append(icon("arrow-right"));
+      function refreshAtDeadline(snapshot) {
+        onDeadline(count, snapshot.next_expiry, async () => {
+          count.firstChild.textContent = "…";
+          try {
+            const fresh = await api("summary", undefined, passive);
+            if (!count.isConnected) return;
+            count.firstChild.textContent = fresh.pending;
+            refreshAtDeadline(fresh);
+          } catch {
+            count.firstChild.textContent = "—";
+            if (count.isConnected)
+              report("검토 대기 건수를 확인하지 못했습니다. 새로 고침하세요.");
+          }
+        });
+      }
+      refreshAtDeadline(s);
+    } else if (n > 0) item.append(icon("arrow-right"));
   }
 }
 function collectionChecks(check, s) {
@@ -1585,6 +1848,7 @@ async function search(p) {
 
 async function render() {
   const current = ++epoch;
+  clearDeadlines();
   const selected = page;
   report("");
   $("refreshLabel").textContent = "새로 고침";
@@ -1685,9 +1949,12 @@ async function render() {
       );
       await Promise.all([roles, principals]);
     }
-    if (current === epoch)
-      $("updated").textContent =
-        timeFormat.format(new Date()) + " 조회 · " + zone;
+    if (current === epoch) {
+      const queried = Number.isFinite(serverOffset)
+        ? new Date(performance.now() + serverOffset)
+        : new Date();
+      $("updated").textContent = timeFormat.format(queried) + " 조회 · " + zone;
+    }
   } catch (error) {
     if (current === epoch) {
       $("updated").textContent = "조회 실패";

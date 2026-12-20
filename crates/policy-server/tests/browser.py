@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 from playwright.sync_api import sync_playwright, expect
 
 root = Path(sys.argv[1])
@@ -60,6 +61,191 @@ def time_dashboard(page):
         })""")
         samples.append(round(elapsed, 1))
     print("Dashboard warm median ms", statistics.median(samples[1:]), "samples", samples[1:])
+
+
+def expiry_workflow(page, button, check_view):
+    """Only the test's temporary database is used. Never alter immutable facts."""
+    def soon(name, lifetime=4):
+        deadline = int(time.time()) + lifetime
+        args = dict(name=name, ticket=ticket, deadline=deadline)
+        with closing(sqlite3.connect(root / "db")) as db, db:
+            db.execute("""INSERT INTO approvals(id,host,state,request,revision)
+                SELECT :name,host,state,json_set(request,'$.request_id',:name,'$.reason',:name),revision
+                FROM approvals WHERE id=:ticket""", args)
+            db.execute("""INSERT INTO approval_facts
+                SELECT :name,rev,action,target_path,args_json,argv_digest,template_id,evidence,
+                scope,:deadline-86400,:deadline FROM approval_facts WHERE approval_id=:ticket""", args)
+        return deadline
+
+    toggle = page.get_by_label("표시할 요청")
+    rows = page.locator(".request-row")
+    first = rows.first
+    expect(rows).to_have_count(2)
+    with page.expect_response("**/api/v2/approvals?expired=true") as expired:
+        toggle.select_option("expired")
+    snapshot = expired.value.json()
+    assert snapshot["items"][0]["id"] == "archived"
+    check_view()
+    expect(rows).to_have_count(1)
+    expect(first).to_contain_text("신청 만료")
+    expect(first).to_contain_text("재신청")
+    first.click()
+    expect(page.locator(".review-pair")).to_contain_text("archived")
+    expect(page.locator(".review-pair")).to_contain_text("결재 기한")
+    expect(page.locator(".records .notice")).to_contain_text("새 지원번호")
+    expect(page.locator(".decision")).to_have_count(0)
+    screenshot(page, "expired")
+    for width in [320, 390, 720, 1280]:
+        page.set_viewport_size({"width": width, "height": 900})
+        check_view()
+        if width == 390:
+            screenshot(page, "expired-narrow")
+    button("지원번호로 진행 확인").click()
+    expect(page.get_by_text("요청 · 신청 만료")).to_be_visible()
+    expect(page.get_by_text("결정 없음")).to_be_visible()
+    expect(page.locator(".records .support strong")).to_contain_text("새 지원번호")
+    screenshot(page, "expired-trace")
+
+    # Present an old snapshot to the browser. The real server sees an expired
+    # request. Both endpoints must return the specific conflict, even if an
+    # apparently usable preview survived on screen.
+    def stale(route):
+        snapshot["items"][0].update(state="pending", request_expired=False, expires=int(time.time()) + 60)
+        route.fulfill(json=snapshot)
+
+    for endpoint in ("preview", "decision"):
+        page.route("**/api/v2/approvals?pending=true", stale, times=1)
+        toggle.select_option("pending")
+        check_view()
+        first.click()
+        if endpoint == "decision":
+            page.get_by_label("결정", exact=True).select_option("reject")
+            page.get_by_label("결정 사유").fill("기한 확인")
+            page.route("**/archived/preview", lambda route: route.fulfill(json={
+                "preview_digest": "00" * 32, "layer_diff": {}, "warnings": [],
+                "expires": int(time.time()) + 60}), times=1)
+            button("결정 미리보기").click()
+            page.once("dialog", lambda dialog: dialog.accept())
+        with page.expect_response(lambda r: r.url.endswith("/archived/" + endpoint)) as response:
+            button("결정 미리보기" if endpoint == "preview" else "확인한 결정 제출").click()
+        assert response.value.status == 409
+        assert response.value.json()["code"] == "ApprovalExpired"
+        expect(rows).to_have_count(0)
+        expect(page.locator("#content .notice")).to_contain_text("새 지원번호")
+        assert "409" not in page.inner_text("body")
+        button("만료된 신청 보기").click()
+        expect(toggle).to_have_value("expired")
+    toggle.select_option("pending")
+    check_view()
+    first.click()
+    for code, expected in [
+        ("PreviewExpired", "미리보기"),
+        ("AlreadyDecided", "이미 결정"),
+        ("RequiresPolicyPublication", "정책 검토"),
+        ("IdempotencyConflict", "이전에 제출"),
+        ("ResubmitApproval", "정보가 없는 이전 신청"),
+        ("OtherConflict", "현재 상태와 충돌"),
+    ]:
+        page.route("**/preview", lambda route: route.fulfill(status=409, json={"code": code}), times=1)
+        button("결정 미리보기").click()
+        expect(page.locator("#status")).to_contain_text(expected)
+        assert "결재 기한이 지나" not in page.locator("#status").inner_text()
+        expect(first).to_contain_text("검토 대기")
+        button("알림 닫기").click()
+
+    # An expired preview can be rebuilt for the same still-live request.
+    page.route("**/preview", lambda route: route.fulfill(json={
+        "preview_digest": "00" * 32, "layer_diff": {"max_uses": 1},
+        "warnings": [], "expires": int(time.time()) + 2}), times=1)
+    button("결정 미리보기").click()
+    expect(button("확인한 결정 제출")).to_be_visible()
+    expect(page.locator(".review-result")).to_contain_text("미리보기 유효 시간")
+    expect(button("확인한 결정 제출")).to_have_count(0)
+    expect(button("결정 미리보기")).to_be_enabled()
+    expect(first).to_contain_text("검토 대기")
+
+    # A skewed workstation clock must not change the deadline. The live
+    # dashboard and a trace are updated in place, with no user refresh.
+    page.evaluate("window.originalNow = Date.now; Date.now = () => 0")
+    soon("dashboard")
+    button("운영 현황").click()
+    expect(page.locator(".inbox strong")).to_have_text("3건")
+    page.get_by_label("지원번호로 요청 추적").fill("dashboard")
+    button("이력 조회").click()
+    expect(page.get_by_text("요청 · 검토 대기")).to_be_visible()
+    expect(page.get_by_text("요청 · 신청 만료")).to_be_visible()
+    expect(page.locator(".inbox strong")).to_have_text("2건")
+    expect(page.get_by_label("지원번호로 요청 추적")).to_have_value("dashboard")
+
+    soon("completed", lifetime=6)
+    soon("detail", lifetime=6)
+    button("결재함").click()
+    toggle.select_option("all")
+    check_view()
+    first.click()
+    expect(page.locator(".review-pair")).to_contain_text("detail")
+    # A second tab completes review in time. Its stale row in the first tab
+    # must show the actual decision when the request window ends.
+    with page.expect_popup() as opened:
+        page.evaluate("window.open('/'); void 0")
+    other = opened.value
+    other.locator(".inbox").click()
+    other.locator(".request-row").nth(1).click()
+    expect(other.locator(".review-pair")).to_contain_text("completed")
+    other.get_by_label("결정", exact=True).select_option("reject")
+    other.get_by_label("결정 사유").fill("검토 완료")
+    other.get_by_role("button", name="결정 미리보기").click()
+    other.once("dialog", lambda dialog: dialog.accept())
+    other.get_by_role("button", name="확인한 결정 제출").click()
+    expect(other.get_by_text("결정 접수 · 반려")).to_be_visible()
+    other.close()
+    button("결정 미리보기").click()
+    expect(button("확인한 결정 제출")).to_be_visible()
+    expect(first).to_contain_text("신청 만료", timeout=9000)
+    expect(rows.nth(1)).to_contain_text("반려")
+    expect(rows.nth(1)).not_to_contain_text("재신청")
+    expect(page.locator(".decision,.review-result")).to_have_count(0)
+    expect(page.locator(".records .notice:visible")).to_contain_text("새 지원번호")
+
+    # Confirming a rejection after the deadline must not even issue a POST.
+    deadline = soon("dialog")
+    toggle.select_option("pending")
+    check_view()
+    first.click()
+    page.get_by_label("결정", exact=True).select_option("reject")
+    page.get_by_label("결정 사유").fill("검토 중 만료")
+    button("결정 미리보기").click()
+    sent = []
+    def record_post(route):
+        sent.append(True)
+        route.abort()
+
+    page.route("**/dialog/decision", record_post)
+
+    def delayed_accept(dialog):
+        time.sleep(max(0, deadline + 0.15 - time.time()))
+        dialog.accept()
+
+    page.once("dialog", delayed_accept)
+    button("확인한 결정 제출").click()
+    expect(button("만료된 신청 보기")).to_be_visible()
+    expect(rows).to_have_count(2)
+    assert not sent
+    screenshot(page, "expired-open")
+    # The expired tab has no pending rows. Its first-page refresh should
+    # discover the next due record and keep the old selection expanded.
+    soon("arrival")
+    toggle.select_option("expired")
+    check_view()
+    first.click()
+    expect(page.locator(".review-pair")).to_contain_text("dialog")
+    expect(rows).to_have_count(5)
+    expect(page.locator(".review-pair")).to_contain_text("dialog")
+    first.click()
+    expect(page.locator(".review-pair").first).to_contain_text("arrival")
+    page.evaluate("Date.now = window.originalNow")
+    toggle.select_option("pending")
+    check_view()
 
 
 def workflow(page):
@@ -209,6 +395,7 @@ def workflow(page):
         check_view()
     button("결재함").click()
     check_view()
+    expiry_workflow(page, button, check_view)
     expect(page.get_by_label("결정 사유")).to_have_count(0)
     first = page.locator("summary").filter(has_text="검토 대기").first
     first.click()
@@ -239,7 +426,8 @@ def workflow(page):
     expect(page.get_by_text("반려되어 권한이 부여되지 않았습니다.", exact=False)).to_be_visible()
     expect(button("작업 상태 조회")).to_have_count(0)
     screenshot(page, "rejected")
-    button("새로 고침").click()
+    # A revision event may already have changed the refresh button's label.
+    page.locator("#refresh").click()
     first.click()
     page.locator("details[open]").get_by_label("결정 사유").fill("재고 확인용 1회")
     button("결정 미리보기").click()
@@ -320,7 +508,8 @@ with ExitStack() as stack:
     pin = base64.b64encode(hashlib.sha256(der).digest()).decode()
     with sync_playwright() as p:
         browser = p.chromium.launch(args=["--ignore-certificate-errors-spki-list=" + pin])
-        page = browser.new_page(locale="ko-KR", viewport={"width": 1280, "height": 900})
+        page = browser.new_page(locale="ko-KR", timezone_id="Asia/Seoul",
+                                viewport={"width": 1280, "height": 900})
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(origin)
