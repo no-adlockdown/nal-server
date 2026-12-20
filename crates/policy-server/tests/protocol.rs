@@ -300,6 +300,54 @@ async fn enroll_publish_chain_restart() -> Result<()> {
         serde_json::from_str::<Value>(&body)?["items"][0]["args"][0],
         "한 글"
     );
+    // A pending request created before upgrade must also reach a polling
+    // agent as a new, stable terminal revision without an issued grant.
+    let archived = "00000000-0000-4000-8000-000000000007";
+    {
+        let mut c = Connection::open(dir.join("db"))?;
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO approvals(id,host,state,request,revision)
+             SELECT ?1,host,state,json_set(request,'$.request_id',?1),revision FROM approvals WHERE id=?2",
+            [archived, "42afe8c4-39c0-41d6-b08e-925c21645167"],
+        )?;
+        tx.execute(
+            "INSERT INTO approval_facts SELECT ?1,rev,action,target_path,args_json,argv_digest,
+             template_id,evidence,scope,unixepoch()-86400,unixepoch() FROM approval_facts WHERE approval_id=?2",
+            [archived, "42afe8c4-39c0-41d6-b08e-925c21645167"],
+        )?;
+        tx.commit()?;
+    }
+    for known_revision in [3, 4] {
+        let reply = agent
+            .get_decision(GetDecisionRequest {
+                request_id: archived.into(),
+                known_revision,
+            })
+            .await?
+            .into_inner();
+        assert_eq!((reply.revision, reply.state.as_str()), (4, "expired"));
+        assert!(reply.raw_result.is_empty() && reply.decision_note.is_empty());
+    }
+    let (body, status) = curl("api/v2/approvals?expired=true", &[], None)?;
+    assert_eq!(status, 200);
+    let archived_rows = serde_json::from_str::<Value>(&body)?["items"].clone();
+    assert_eq!(archived_rows.as_array().unwrap().len(), 1);
+    assert_eq!(archived_rows[0]["id"], archived);
+    assert_eq!(archived_rows[0]["request_expired"], true);
+    // Background deadline checks must not keep the admin session alive.
+    {
+        let c = Connection::open(dir.join("db"))?;
+        let idle = now() + 120;
+        c.execute("UPDATE admin_session SET idle_exp=?", [idle])?;
+        let passive = ["X-NAL-Passive: 1".to_string()];
+        assert_eq!(curl("api/v2/summary", &passive, None)?.1, 200);
+        assert_eq!(
+            c.query_row("SELECT idle_exp FROM admin_session", [], |r| r
+                .get::<_, i64>(0))?,
+            idle
+        );
+    }
     assert_eq!(
         curl("api/v2/ad/sync", &[format!("Origin: {origin}")], Some("{}"))?.1,
         403
@@ -316,6 +364,10 @@ async fn enroll_publish_chain_restart() -> Result<()> {
         403
     );
     assert_eq!(curl("api/v2/auth/logout", &headers, Some("{}"))?.1, 204);
+    assert_eq!(
+        curl("api/v2/summary", &["X-NAL-Passive: 1".into()], None)?.1,
+        401
+    );
     assert_eq!(curl("api/v2/me", &[], None)?.1, 401);
     let policy = json!(Policy::default()).to_string();
     assert_eq!(

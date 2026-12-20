@@ -22,6 +22,14 @@ pub fn now() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
+
+// Bind ?1 to one server timestamp (Unix seconds) for the whole query. Keep
+// the stored state indexable and the immutable request and decision untouched.
+// Legacy requests have no facts. An existing expired grant is a different event.
+const APPROVAL_ROWS: &str = "(SELECT a.rowid, a.*, f.created, f.exp, f.target_path, f.argv_digest,
+    CASE WHEN a.state='pending' AND f.exp<=?1 THEN 'expired' ELSE a.state END AS review_state
+    FROM approvals a LEFT JOIN approval_facts f ON f.approval_id=a.id)";
+
 #[derive(Clone)]
 pub struct App {
     event_view_days: Option<u32>,
